@@ -77,10 +77,16 @@
 
 ## 隐私与权限说明
 
-CardDeck 坚持 **100% Local-First（纯本地运行）**：
-- **零联网、零遥测、零账号**：不采集、不上传任何配置、窗口内容、对话或使用记录。
-- **辅助功能（Accessibility）**：仅用于通过 macOS 官方 `AXUIElement` API 将你主动选中的桌面应用窗口对齐到主舞台并支持双向拖动跟随。
-- **屏幕录制（Screen Recording，可选）**：仅用于授权后本地实时采样当前应用左侧栏边缘像素颜色以实现 1:1 色彩融合；不录像、不保存截图、不联网传输。不授权也可正常使用内置校准配色。
+CardDeck 自身坚持 **Local-First（纯本地运行）**：
+- **卡包自身零遥测、零账号、不上传任何本机数据**：CardDeck 不会发起任何统计、上报或账号同步请求；用户主动添加的「网页卡片」或内置终端内运行的外部命令，会按你自己的访问行为与对应站点/工具通信。
+- **辅助功能（Accessibility）**：仅用于通过 macOS 官方 `AXUIElement` API 将你主动选中的桌面应用窗口对齐到主舞台、枚举多窗口列表及支持双向拖动跟随。
+- **屏幕录制（Screen Recording，可选）**：仅在你手动授权且开启「应用配色联动」后，通过 `ScreenCaptureKit` 在本机内存中抓取当前受管窗口缩略帧（优先无阴影独立窗口），随即仅对贴靠侧的侧边栏区域统计主导 RGB 色彩并立刻丢弃图像数据；不录像、不落盘保存截图、不联网传输。不授权也可正常使用内置校准配色。
+- **本机 AI 任务状态读取（可选开关）**：开启「偏好设置 → 工作台 → 读取本机 AI 客户端状态日志」时，CardDeck 会以**纯本机只读**方式读取以下外部客户端的运行状态，以判断任务是否执行中并在悬停任务卡展示会话标题（可在设置中随时关闭，关闭后完全不访问外部应用文件）：
+  - MiniMax Code：`~/.minimax/v2/sqlite/runtime-state.sqlite`（读取 turn 租约、可见会话标题与后台任务状态）
+  - Antigravity：`~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl`（读取尾部生命周期状态）
+  - Codex：`~/.codex/state_5.sqlite` 及对应 rollout JSONL（读取会话标题与 `task_started` / `task_complete` 生命周期事件）
+- **内置终端剪贴板安全**：默认禁止终端内程序通过 OSC 52 读取或写入系统剪贴板（OSC 52 读取始终禁止；写入需在设置中显式开启），用户手动 `⌘C` / `⌘V` 复制粘贴不受影响。
+- **程序坞（Dock）精简与恢复**：仅在你开启程序坞精简或自动隐藏时修改 `com.apple.dock` 的 `persistent-apps` / `recent-apps` / `autohide`，所有操作均先校验备份落盘，恢复时先校验系统写入成功再清理备份。
 
 ---
 

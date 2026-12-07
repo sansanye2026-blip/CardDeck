@@ -15,6 +15,13 @@ final class DockManager {
         let tile: [String: Any]
     }
 
+    private struct BackupSnapshot {
+        var entries: [BackupEntry]
+        var originalOrder: [String]
+        var addedSelfTile: Bool
+        var selfTileKey: String?
+    }
+
     let backupURL: URL
     let autoHideBackupURL: URL
     private let readPersistentApps: () -> [[String: Any]]?
@@ -29,13 +36,17 @@ final class DockManager {
         backupURL: URL? = nil,
         readPersistentApps: (() -> [[String: Any]]?)? = nil,
         writePersistentApps: (([[String: Any]]) -> Bool)? = nil,
+        readRecentApps: (() -> [[String: Any]]?)? = nil,
+        writeRecentApps: (([[String: Any]]) -> Bool)? = nil,
+        readAutoHide: (() -> Bool)? = nil,
+        writeAutoHide: ((Bool) -> Bool)? = nil,
         restartDock: (() -> Void)? = nil
     ) {
         let parent = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let resolvedBackup = backupURL ?? parent.appendingPathComponent("CardDeck/dock-backup.plist")
         self.backupURL = resolvedBackup
         self.autoHideBackupURL = resolvedBackup.deletingLastPathComponent().appendingPathComponent("dock-autohide-backup.plist")
-        let customIO = (readPersistentApps != nil || writePersistentApps != nil)
+        let customIO = (readPersistentApps != nil || writePersistentApps != nil || readAutoHide != nil || writeAutoHide != nil)
         self.readPersistentApps = readPersistentApps ?? {
             CFPreferencesAppSynchronize("com.apple.dock" as CFString)
             return CFPreferencesCopyAppValue("persistent-apps" as CFString, "com.apple.dock" as CFString) as? [[String: Any]]
@@ -44,22 +55,22 @@ final class DockManager {
             CFPreferencesSetAppValue("persistent-apps" as CFString, items as CFPropertyList, "com.apple.dock" as CFString)
             return CFPreferencesAppSynchronize("com.apple.dock" as CFString)
         }
-        self.readRecentApps = customIO ? { nil } : {
+        self.readRecentApps = readRecentApps ?? (customIO ? { nil } : {
             CFPreferencesAppSynchronize("com.apple.dock" as CFString)
             return CFPreferencesCopyAppValue("recent-apps" as CFString, "com.apple.dock" as CFString) as? [[String: Any]]
-        }
-        self.writeRecentApps = customIO ? { _ in true } : { items in
+        })
+        self.writeRecentApps = writeRecentApps ?? (customIO ? { _ in true } : { items in
             CFPreferencesSetAppValue("recent-apps" as CFString, items as CFPropertyList, "com.apple.dock" as CFString)
             return CFPreferencesAppSynchronize("com.apple.dock" as CFString)
-        }
-        self.readAutoHide = customIO ? { false } : {
+        })
+        self.readAutoHide = readAutoHide ?? (customIO ? { false } : {
             CFPreferencesAppSynchronize("com.apple.dock" as CFString)
             return (CFPreferencesCopyAppValue("autohide" as CFString, "com.apple.dock" as CFString) as? Bool) ?? false
-        }
-        self.writeAutoHide = customIO ? { _ in true } : { hidden in
+        })
+        self.writeAutoHide = writeAutoHide ?? (customIO ? { _ in true } : { hidden in
             CFPreferencesSetAppValue("autohide" as CFString, hidden as CFPropertyList, "com.apple.dock" as CFString)
             return CFPreferencesAppSynchronize("com.apple.dock" as CFString)
-        }
+        })
         self.restartDock = restartDock ?? {
             let task = Process()
             task.executableURL = URL(fileURLWithPath: "/usr/bin/killall")
@@ -75,7 +86,7 @@ final class DockManager {
         }
     }
 
-    var backedUpCount: Int { loadBackup().count }
+    var backedUpCount: Int { loadSnapshot().entries.count }
 
     func countManagedPinnedApps(cards: [CardItem]) -> Int {
         guard let current = readPersistentApps() else { return 0 }
@@ -83,8 +94,8 @@ final class DockManager {
         return current.filter { matcher.matches(tile: $0) }.count
     }
 
-    /// Deduplicates and updates any existing CardDeck Dock pin so it always points to the running bundle
-    /// (preventing duplicate Dock icons when moving from build/CardDeck.app to /Applications/CardDeck.app).
+    /// Deduplicates and updates any existing CardDeck Dock pin strictly matching our own bundle identifier
+    /// (never touching another developer's app that merely shares the `CardDeck.app` filename).
     func syncSelfDockPin(to selfAppURL: URL = Bundle.main.bundleURL) {
         guard selfAppURL.pathExtension.lowercased() == "app",
               let current = readPersistentApps() else { return }
@@ -96,10 +107,20 @@ final class DockManager {
 
         for tile in current {
             let data = tile["tile-data"] as? [String: Any]
-            let bid = data?["bundle-identifier"] as? String
+            let bid = (data?["bundle-identifier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let rawURL = (data?["file-data"] as? [String: Any])?["_CFURLString"] as? String
-            let tilePath = rawURL.flatMap(URL.init(string:))?.standardizedFileURL.path
-            let isCardDeck = (bid == selfID) || (tilePath?.hasSuffix("/CardDeck.app") == true)
+            let tileURL = rawURL.flatMap(URL.init(string:))?.standardizedFileURL
+            let tilePath = tileURL?.path
+
+            let isCardDeck: Bool
+            if let bid, !bid.isEmpty {
+                isCardDeck = (bid == selfID)
+            } else if let tileURL {
+                let resolvedBID = Bundle(url: tileURL)?.bundleIdentifier
+                isCardDeck = (resolvedBID == selfID) || (resolvedBID == nil && tilePath == desiredPath)
+            } else {
+                isCardDeck = false
+            }
 
             if isCardDeck {
                 if !foundSelf {
@@ -142,12 +163,14 @@ final class DockManager {
 
         // Optionally ensure CardDeck itself has a pin so the Dock keeps exactly one entry.
         var addedSelf = false
+        var addedSelfKey: String?
         if keepSelfInDock, let selfAppURL, selfAppURL.pathExtension.lowercased() == "app" {
             let selfID = Bundle(url: selfAppURL)?.bundleIdentifier ?? "com.sansanye.carddeck"
             let alreadyPinned = kept.contains { tileMatches(tile: $0, bundleID: selfID, path: selfAppURL.standardizedFileURL.path) }
             if !alreadyPinned, let selfTile = Self.makeDockTile(appURL: selfAppURL, bundleID: selfID) {
                 kept.append(selfTile)
                 addedSelf = true
+                addedSelfKey = tileIdentity(selfTile)
             }
         }
 
@@ -164,15 +187,34 @@ final class DockManager {
             return DockOperationResult(changedCount: 0, message: "程序坞已精简，没有多余的已接入应用固定图标。")
         }
 
-        if !removed.isEmpty {
-            var existing = loadBackup()
+        if !removed.isEmpty || addedSelf {
+            var snapshot = loadSnapshot()
+            if snapshot.originalOrder.isEmpty {
+                snapshot.originalOrder = current.map(tileIdentity).filter { !$0.isEmpty }
+            }
             for entry in removed {
                 let key = tileIdentity(entry.tile)
-                if !existing.contains(where: { tileIdentity($0.tile) == key }) {
-                    existing.append(entry)
+                if !snapshot.entries.contains(where: { tileIdentity($0.tile) == key }) {
+                    snapshot.entries.append(entry)
+                }
+                if !key.isEmpty && !snapshot.originalOrder.contains(key) {
+                    // A newly pinned app added between prune rounds: anchor it beside its current neighbor.
+                    if entry.index > 0,
+                       let prevPos = snapshot.originalOrder.firstIndex(of: tileIdentity(current[entry.index - 1])) {
+                        snapshot.originalOrder.insert(key, at: prevPos + 1)
+                    } else if entry.index + 1 < current.count,
+                              let nextPos = snapshot.originalOrder.firstIndex(of: tileIdentity(current[entry.index + 1])) {
+                        snapshot.originalOrder.insert(key, at: nextPos)
+                    } else {
+                        snapshot.originalOrder.append(key)
+                    }
                 }
             }
-            guard saveBackup(existing) else {
+            if addedSelf {
+                snapshot.addedSelfTile = true
+                snapshot.selfTileKey = addedSelfKey
+            }
+            guard saveSnapshot(snapshot) else {
                 return DockOperationResult(changedCount: 0, message: "无法写入程序坞备份，已取消修改以保护原配置。")
             }
         }
@@ -190,20 +232,69 @@ final class DockManager {
     }
 
     func restorePrunedApps() -> DockOperationResult {
-        let backup = loadBackup()
-        guard !backup.isEmpty else {
+        let snapshot = loadSnapshot()
+        guard !snapshot.entries.isEmpty || snapshot.addedSelfTile else {
             return DockOperationResult(changedCount: 0, message: "没有需要恢复的程序坞图标备份。")
         }
         guard var current = readPersistentApps() else {
             return DockOperationResult(changedCount: 0, message: "未能读取系统程序坞配置。")
         }
 
+        // Remove the self pin if CardDeck was NOT pinned prior to pruning.
+        var removedSelf = false
+        if snapshot.addedSelfTile, let selfKey = snapshot.selfTileKey, !selfKey.isEmpty {
+            let before = current.count
+            current.removeAll { tileIdentity($0) == selfKey }
+            removedSelf = current.count != before
+        }
+
+        // Restore all pruned tiles in their exact original relative order using `originalOrder`.
+        let orderIndex: [String: Int] = Dictionary(
+            snapshot.originalOrder.enumerated().map { ($0.element, $0.offset) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let sortedEntries = snapshot.entries.sorted { a, b in
+            let ka = tileIdentity(a.tile)
+            let kb = tileIdentity(b.tile)
+            let oa = orderIndex[ka] ?? Int.max
+            let ob = orderIndex[kb] ?? Int.max
+            if oa != ob { return oa < ob }
+            return a.index < b.index
+        }
+
         var restored = 0
-        for entry in backup.sorted(by: { $0.index < $1.index }) {
+        for entry in sortedEntries {
             let key = tileIdentity(entry.tile)
             guard !current.contains(where: { tileIdentity($0) == key }) else { continue }
-            let insertAt = min(max(0, entry.index), current.count)
-            current.insert(entry.tile, at: insertAt)
+            let insertAt: Int
+            if let myRank = orderIndex[key] {
+                // Find the latest original tile ranked BEFORE `myRank` that already exists in `current`.
+                var afterPos: Int?
+                var bestPrevRank = -1
+                for (curIdx, tile) in current.enumerated() {
+                    if let r = orderIndex[tileIdentity(tile)], r < myRank, r > bestPrevRank {
+                        bestPrevRank = r
+                        afterPos = curIdx + 1
+                    }
+                }
+                if let afterPos {
+                    insertAt = afterPos
+                } else {
+                    // Otherwise insert right before the earliest original tile ranked AFTER `myRank`.
+                    var beforePos: Int?
+                    var bestNextRank = Int.max
+                    for (curIdx, tile) in current.enumerated() {
+                        if let r = orderIndex[tileIdentity(tile)], r > myRank, r < bestNextRank {
+                            bestNextRank = r
+                            beforePos = curIdx
+                        }
+                    }
+                    insertAt = beforePos ?? min(max(0, entry.index), current.count)
+                }
+            } else {
+                insertAt = min(max(0, entry.index), current.count)
+            }
+            current.insert(entry.tile, at: min(max(0, insertAt), current.count))
             restored += 1
         }
 
@@ -212,25 +303,34 @@ final class DockManager {
         }
         try? FileManager.default.removeItem(at: backupURL)
         restartDock()
+        if restored == 0 && removedSelf {
+            return DockOperationResult(changedCount: 1, message: "已恢复原程序坞状态并移出精简期间添加的卡包图标。")
+        }
         return DockOperationResult(changedCount: restored, message: "已将 \(restored) 个应用图标恢复到程序坞。")
     }
 
-    /// Enables macOS Dock auto-hide while CardDeck is running, backing up the user's original state for lossless restore on exit.
+    /// Enables macOS Dock auto-hide while CardDeck is running, transactionally verifying backup creation
+    /// BEFORE altering Dock settings and verifying system restore BEFORE deleting the backup.
     @discardableResult
     func applyAutoHideDock(_ enabled: Bool) -> DockOperationResult {
         if enabled {
             let current = readAutoHide()
-            if !FileManager.default.fileExists(atPath: autoHideBackupURL.path) {
+            let hadBackup = FileManager.default.fileExists(atPath: autoHideBackupURL.path)
+            if !hadBackup {
                 let payload: [String: Any] = ["originalAutoHide": current]
-                try? FileManager.default.createDirectory(at: autoHideBackupURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                if let data = try? PropertyListSerialization.data(fromPropertyList: payload, format: .binary, options: 0) {
-                    try? data.write(to: autoHideBackupURL, options: .atomic)
+                do {
+                    try FileManager.default.createDirectory(at: autoHideBackupURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    let data = try PropertyListSerialization.data(fromPropertyList: payload, format: .binary, options: 0)
+                    try data.write(to: autoHideBackupURL, options: .atomic)
+                } catch {
+                    return DockOperationResult(changedCount: 0, message: "无法写入程序坞自动隐藏备份，已取消修改以保护原配置。")
                 }
             }
             guard !current else {
                 return DockOperationResult(changedCount: 0, message: "系统程序坞已处于自动隐藏状态。")
             }
             guard writeAutoHide(true) else {
+                if !hadBackup { try? FileManager.default.removeItem(at: autoHideBackupURL) }
                 return DockOperationResult(changedCount: 0, message: "设置程序坞自动隐藏失败。")
             }
             restartDock()
@@ -247,16 +347,21 @@ final class DockManager {
               let original = plist["originalAutoHide"] as? Bool else {
             return DockOperationResult(changedCount: 0, message: "系统程序坞状态无需恢复。")
         }
-        try? FileManager.default.removeItem(at: autoHideBackupURL)
         let current = readAutoHide()
-        guard current != original else {
-            return DockOperationResult(changedCount: 0, message: "已恢复原程序坞自动隐藏设置。")
+        if current != original {
+            guard writeAutoHide(original) else {
+                // Keep backup intact so the user or next shutdown can retry cleanly!
+                return DockOperationResult(changedCount: 0, message: "恢复程序坞显示状态失败，已保留原备份供重试。")
+            }
+            guard readAutoHide() == original else {
+                return DockOperationResult(changedCount: 0, message: "程序坞状态回读校验未通过，已保留原备份供重试。")
+            }
+            try? FileManager.default.removeItem(at: autoHideBackupURL)
+            restartDock()
+            return DockOperationResult(changedCount: 1, message: original ? "已保持系统程序坞自动隐藏。" : "已恢复系统程序坞常显状态。")
         }
-        guard writeAutoHide(original) else {
-            return DockOperationResult(changedCount: 0, message: "恢复程序坞显示状态失败。")
-        }
-        restartDock()
-        return DockOperationResult(changedCount: 1, message: original ? "已保持系统程序坞自动隐藏。" : "已恢复系统程序坞常显状态。")
+        try? FileManager.default.removeItem(at: autoHideBackupURL)
+        return DockOperationResult(changedCount: 0, message: "已恢复原程序坞自动隐藏设置。")
     }
 
     // MARK: - Helpers
@@ -341,18 +446,43 @@ final class DockManager {
         ]
     }
 
-    private func loadBackup() -> [BackupEntry] {
+    private func loadSnapshot() -> BackupSnapshot {
         guard let data = try? Data(contentsOf: backupURL),
-              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [[String: Any]]
-        else { return [] }
-        return plist.compactMap { dict in
-            guard let index = dict["index"] as? Int, let tile = dict["tile"] as? [String: Any] else { return nil }
-            return BackupEntry(index: index, tile: tile)
+              let raw = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+        else {
+            return BackupSnapshot(entries: [], originalOrder: [], addedSelfTile: false, selfTileKey: nil)
         }
+        if let dict = raw as? [String: Any] {
+            let rawEntries = dict["entries"] as? [[String: Any]] ?? []
+            let entries: [BackupEntry] = rawEntries.compactMap { item in
+                guard let index = item["index"] as? Int, let tile = item["tile"] as? [String: Any] else { return nil }
+                return BackupEntry(index: index, tile: tile)
+            }
+            let originalOrder = dict["originalOrder"] as? [String] ?? []
+            let addedSelf = dict["addedSelfTile"] as? Bool ?? false
+            let selfKey = dict["selfTileKey"] as? String
+            return BackupSnapshot(entries: entries, originalOrder: originalOrder, addedSelfTile: addedSelf, selfTileKey: selfKey)
+        }
+        // Backwards compatibility with v2.x array-only backup files.
+        if let legacy = raw as? [[String: Any]] {
+            let entries: [BackupEntry] = legacy.compactMap { item in
+                guard let index = item["index"] as? Int, let tile = item["tile"] as? [String: Any] else { return nil }
+                return BackupEntry(index: index, tile: tile)
+            }
+            return BackupSnapshot(entries: entries, originalOrder: [], addedSelfTile: false, selfTileKey: nil)
+        }
+        return BackupSnapshot(entries: [], originalOrder: [], addedSelfTile: false, selfTileKey: nil)
     }
 
-    private func saveBackup(_ entries: [BackupEntry]) -> Bool {
-        let payload: [[String: Any]] = entries.map { ["index": $0.index, "tile": $0.tile] }
+    private func saveSnapshot(_ snapshot: BackupSnapshot) -> Bool {
+        var payload: [String: Any] = [
+            "entries": snapshot.entries.map { ["index": $0.index, "tile": $0.tile] },
+            "originalOrder": snapshot.originalOrder,
+            "addedSelfTile": snapshot.addedSelfTile
+        ]
+        if let selfKey = snapshot.selfTileKey {
+            payload["selfTileKey"] = selfKey
+        }
         do {
             try FileManager.default.createDirectory(at: backupURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             let data = try PropertyListSerialization.data(fromPropertyList: payload, format: .binary, options: 0)

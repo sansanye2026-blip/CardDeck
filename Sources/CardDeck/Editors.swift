@@ -2,6 +2,7 @@ import AppKit
 import Carbon
 import SwiftUI
 import UniformTypeIdentifiers
+import WebKit
 
 private extension String {
     var deckTrimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -386,9 +387,23 @@ struct CardEditor: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .alert("移除「\(editing.name)」？", isPresented: $confirmDelete) {
-            Button("移除", role: .destructive) { store.remove(editing.id); onDone() }
-            Button("取消", role: .cancel) {}
-        } message: { Text("卡片将从卡包中移除，电脑上的应用会保留。") }
+            if editing.kind == .webApp {
+                Button("移除并清除网站数据", role: .destructive) {
+                    WKWebsiteDataStore.remove(forIdentifier: editing.id) { _ in }
+                    store.remove(editing.id)
+                    onDone()
+                }
+                Button("仅移除卡片") { store.remove(editing.id); onDone() }
+                Button("取消", role: .cancel) {}
+            } else {
+                Button("移除", role: .destructive) { store.remove(editing.id); onDone() }
+                Button("取消", role: .cancel) {}
+            }
+        } message: {
+            Text(editing.kind == .webApp
+                 ? "可选择同时清除该网页卡片独立的登录态与缓存数据，或仅从卡包移除。"
+                 : "卡片将从卡包中移除，电脑上的应用会保留。")
+        }
     }
 
     private func chooseDirectory() {
@@ -640,6 +655,20 @@ struct DeckSettings: View {
             }
             FormField("终端字号") {
                 Stepper("\(String(format: "%.1f", store.config.terminalFontSize)) pt（⌘+ / ⌘- 随时缩放）", value: $store.config.terminalFontSize, in: 10...24, step: 0.5)
+            }
+            FormField("终端剪贴板") {
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("允许终端程序通过 OSC 52 写入系统剪贴板", isOn: $store.config.allowTerminalClipboardWrite)
+                    Text("默认关闭：阻止终端内程序静默覆盖剪贴板，且始终禁止通过 OSC 52 读取剪贴板；手动 ⌘C / ⌘V 复制粘贴不受影响。")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            FormField("任务状态读取") {
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("读取本机 AI 客户端状态日志以显示任务详情与标题", isOn: $store.config.readExternalTaskDetails)
+                    Text("开启时仅在本机只读检查 MiniMax Code、Antigravity 与 Codex 的本地状态数据库/日志，用于在悬停卡片展示任务进度与标题；关闭后不访问外部软件数据，仅保留基础运行状态。")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
             }
             FormField("独占模式") {
                 Toggle("切卡时自动隐藏其他受管应用", isOn: $store.config.exclusive)

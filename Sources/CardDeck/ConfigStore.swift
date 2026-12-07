@@ -111,9 +111,14 @@ struct CardItem: Identifiable, Codable, Equatable, Hashable {
 
     var appURL: URL? {
         guard kind == .desktopApp else { return nil }
-        if let bundleIdentifier, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier),
-           FileManager.default.fileExists(atPath: url.path) { return url }
-        if let appPath, FileManager.default.fileExists(atPath: appPath) { return URL(fileURLWithPath: appPath) }
+        if let appPath, !appPath.isEmpty, FileManager.default.fileExists(atPath: appPath) {
+            return URL(fileURLWithPath: appPath).standardizedFileURL
+        }
+        if let bundleIdentifier, !bundleIdentifier.isEmpty,
+           let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier),
+           FileManager.default.fileExists(atPath: url.path) {
+            return url.standardizedFileURL
+        }
         return nil
     }
 }
@@ -150,7 +155,7 @@ struct DeckConfig: Codable, Equatable {
         "com.follow.clash",
         "party.mihomo.app"
     ]
-    static let currentVersion = 9
+    static let currentVersion = 10
     private(set) var version = currentVersion
     var cards: [CardItem] = []
     var groups = standardGroups
@@ -165,6 +170,8 @@ struct DeckConfig: Codable, Equatable {
     var adaptRailThemeToActiveApp = true
     var restoreLastSessionOnLaunch = false
     var quitAllWhitelist: [String] = defaultQuitAllWhitelist
+    var readExternalTaskDetails = true
+    var allowTerminalClipboardWrite = false
     var preset: StagePreset = .full
     var ratio = 0.5
     var modifierFlags = UInt32(controlKey | optionKey)
@@ -280,6 +287,8 @@ extension DeckConfig {
             restoreLastSessionOnLaunch = false
             quitAllWhitelist = Self.defaultQuitAllWhitelist
         }
+        readExternalTaskDetails = try c.decodeIfPresent(Bool.self, forKey: .readExternalTaskDetails) ?? true
+        allowTerminalClipboardWrite = try c.decodeIfPresent(Bool.self, forKey: .allowTerminalClipboardWrite) ?? false
         preset = try c.decodeIfPresent(StagePreset.self, forKey: .preset) ?? preset
         ratio = try c.decodeIfPresent(Double.self, forKey: .ratio) ?? ratio
         modifierFlags = try c.decodeIfPresent(UInt32.self, forKey: .modifierFlags) ?? modifierFlags
@@ -487,6 +496,7 @@ final class ConfigStore: ObservableObject {
         }
     }
     @Published var errorMessage: String?
+    @Published private(set) var isReadOnlyFutureVersion = false
     let configurationURL: URL
     private var canSave = true
     private var dirty = false
@@ -500,6 +510,13 @@ final class ConfigStore: ObservableObject {
             do {
                 let file = try JSONDecoder().decode(SavedFile.self, from: Data(contentsOf: url))
                 var loaded = file.config
+                if file.savedVersion > DeckConfig.currentVersion {
+                    config = loaded
+                    canSave = false
+                    isReadOnlyFutureVersion = true
+                    errorMessage = "检测到更高版本的配置文件（v\(file.savedVersion)，当前支持 v\(DeckConfig.currentVersion)）。已以只读兼容模式载入，本次会话不会覆盖原配置文件，以避免丢失新版本字段。"
+                    return
+                }
                 // On real user upgrade from < v8, seamlessly enroll installed proxy apps (Clash Verge, CatBox, 二猫云, etc.).
                 if configurationURL == nil && file.savedVersion < 8 {
                     let proxies = CardDiscovery.proxyPresets()
@@ -605,7 +622,10 @@ final class ConfigStore: ObservableObject {
         guard card.kind == .desktopApp else { return nil }
         return config.cards.first { existing in
             guard existing.kind == .desktopApp, existing.id != card.id else { return false }
-            if let id = card.bundleIdentifier, existing.bundleIdentifier == id { return true }
+            if let pathA = card.appPath, !pathA.isEmpty, let pathB = existing.appPath, !pathB.isEmpty {
+                return URL(fileURLWithPath: pathA).standardizedFileURL == URL(fileURLWithPath: pathB).standardizedFileURL
+            }
+            if let id = card.bundleIdentifier, !id.isEmpty, existing.bundleIdentifier == id { return true }
             return card.appPath != nil && existing.appPath == card.appPath
         }
     }

@@ -120,7 +120,7 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleRail() { deck?.store.config.collapsed.toggle() }
     @objc private func newCard() { deck?.edit() }
     @objc private func settings() { deck?.settings() }
-    @objc private func quitDeck() { deck?.requestQuit() }
+    @objc private func quitDeck() { deck?.requestQuit(fromShortcut: NSApp.currentEvent?.type == .keyDown) }
     @objc private func sleepApps() { deck?.sleepBackground() }
     @objc private func zoomInTerminal() { deck?.adjustTerminalFont(delta: 1.5) }
     @objc private func zoomOutTerminal() { deck?.adjustTerminalFont(delta: -1.5) }

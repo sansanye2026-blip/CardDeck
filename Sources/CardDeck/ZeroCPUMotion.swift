@@ -50,9 +50,10 @@ final class CAPulsingRingView: NSView {
         self.lineWidth = lineWidth
         gradientLayer.colors = colors.map(\.cgColor)
         updateGeometry()
-        if enabled != isPulsing {
-            isPulsing = enabled
-            if enabled {
+        let effectiveEnabled = enabled && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if effectiveEnabled != isPulsing {
+            isPulsing = effectiveEnabled
+            if effectiveEnabled {
                 let anim = CABasicAnimation(keyPath: "opacity")
                 anim.fromValue = 1.0
                 anim.toValue = 0.42
@@ -128,9 +129,10 @@ final class CAPulsingDotView: NSView {
         updateFrame()
         CATransaction.commit()
 
-        if pulsing != isPulsing {
-            isPulsing = pulsing
-            if pulsing {
+        let effectivePulsing = pulsing && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if effectivePulsing != isPulsing {
+            isPulsing = effectivePulsing
+            if effectivePulsing {
                 let op = CABasicAnimation(keyPath: "opacity")
                 op.fromValue = 1.0
                 op.toValue = 0.48
@@ -217,6 +219,11 @@ final class CAShimmerSweepView: NSView {
 
     private func restartAnimation() {
         sheenLayer.removeAllAnimations()
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            sheenLayer.isHidden = true
+            return
+        }
+        sheenLayer.isHidden = false
         let w = bounds.width
         let h = bounds.height
         let sheenW = max(16, w * 0.65)
@@ -306,6 +313,12 @@ final class CAFlowingBarView: NSView {
         let barW = max(24, w * 0.40)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            barLayer.frame = CGRect(x: (w - barW) * 0.5, y: 0, width: barW, height: h)
+            barLayer.cornerRadius = h * 0.5
+            CATransaction.commit()
+            return
+        }
         barLayer.frame = CGRect(x: 0, y: 0, width: barW, height: h)
         barLayer.cornerRadius = h * 0.5
         CATransaction.commit()

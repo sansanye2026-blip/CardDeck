@@ -225,6 +225,46 @@ final class AppThemeSampler {
         return dominantSurfaceWithStats(from: image, cropRect: crop, sourceLabel: label)
     }
 
+    /// Pure z-order occlusion check: returns true if any third-party normal-layer window sits above `targetWindowID`
+    /// and overlaps more than 15% of `stripGlobal`, preventing composited fallback from sampling a foreign window.
+    nonisolated static func isSamplingStripOccluded(
+        targetWindowID: CGWindowID,
+        targetPID: pid_t?,
+        selfPID: pid_t,
+        stripGlobal: CGRect,
+        frontToBackWindows: [(windowID: CGWindowID, ownerPID: pid_t, layer: Int, bounds: CGRect)]
+    ) -> Bool {
+        let stripArea = max(1, stripGlobal.width * stripGlobal.height)
+        for entry in frontToBackWindows {
+            if entry.windowID == targetWindowID {
+                return false
+            }
+            guard entry.layer == 0,
+                  entry.ownerPID != selfPID,
+                  entry.ownerPID != targetPID else { continue }
+            let overlap = entry.bounds.intersection(stripGlobal)
+            if !overlap.isNull && (overlap.width * overlap.height) / stripArea > 0.15 {
+                return true
+            }
+        }
+        return false
+    }
+
+    nonisolated private static func currentOnScreenWindowsFrontToBack() -> [(windowID: CGWindowID, ownerPID: pid_t, layer: Int, bounds: CGRect)] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        return list.compactMap { entry in
+            guard let wid = entry[kCGWindowNumber as String] as? CGWindowID,
+                  let pid = entry[kCGWindowOwnerPID as String] as? pid_t,
+                  let layer = entry[kCGWindowLayer as String] as? Int,
+                  let dict = entry[kCGWindowBounds as String] as? NSDictionary else { return nil }
+            var rect = CGRect.zero
+            guard CGRectMakeWithDictionaryRepresentation(dict, &rect) else { return nil }
+            return (wid, pid, layer, rect)
+        }
+    }
+
     nonisolated private static func captureCompositedDisplaySidebar(
         window: SCWindow,
         content: SCShareableContent,
@@ -259,6 +299,18 @@ final class AppThemeSampler {
 
         let clamped = stripGlobal.intersection(display.frame)
         guard !clamped.isNull, clamped.width >= 16, clamped.height >= 16 else { return nil }
+
+        // Refuse composited sampling if another app's window occludes the target sidebar strip.
+        let zWindows = currentOnScreenWindowsFrontToBack()
+        if isSamplingStripOccluded(
+            targetWindowID: window.windowID,
+            targetPID: window.owningApplication?.processID,
+            selfPID: selfPID,
+            stripGlobal: clamped,
+            frontToBackWindows: zWindows
+        ) {
+            return nil
+        }
 
         let localRect = CGRect(
             x: clamped.minX - display.frame.minX,

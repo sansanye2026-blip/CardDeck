@@ -259,11 +259,15 @@ private final class AXWatch: @unchecked Sendable {
 
 @MainActor
 final class DesktopEngine {
+    enum SwitchStage: String { case focusIssued, placed, oldHidden }
+
     var onChange: (() -> Void)?
     var onSnapBack: (() -> Void)?
     var onFullScreenIntercept: ((UUID) -> Void)?
     var onExternalActivate: ((UUID) -> Void)?
     var onWindowDocked: ((UUID, CGWindowID) -> Void)?
+    var onAppTerminated: (([UUID], pid_t) -> Void)?
+    var onSwitchStage: ((UUID, SwitchStage, TimeInterval) -> Void)?
     enum FollowPhase { case moved, dragging, released(CGPoint) }
     var onFollow: ((UUID, CGRect, FollowPhase) -> Void)?
     var isFollowingDrag: Bool { slots.values.contains { $0.followingDrag } }
@@ -370,8 +374,12 @@ final class DesktopEngine {
     private var cachedApps: [UUID: NSRunningApplication] = [:]
     private var missingAppIDs = Set<UUID>()
     private var cachedWindowChoices: [UUID: [WindowChoice]] = [:]
+    private var cachedWindowHandles: [UUID: [String: AXUIElement]] = [:]
     private var lastWindowChoiceProbe: [UUID: TimeInterval] = [:]
     private let windowChoiceQueue = DispatchQueue(label: "com.sansanye.carddeck.windowChoices", qos: .userInitiated)
+    private var launchGeneration: [UUID: UInt64] = [:]
+    private var activeColdLaunch: [UUID: (generation: UInt64, preExistingPIDs: Set<pid_t>)] = [:]
+    private var cancelledColdLaunch: [UUID: (generation: UInt64, preExistingPIDs: Set<pid_t>)] = [:]
 
     init() {
         let center = NSWorkspace.shared.notificationCenter
@@ -401,32 +409,97 @@ final class DesktopEngine {
         }
     }
 
+    /// Pure helper for matching a running application to a desktop card.
+    /// When `card.appPath` points to an existing bundle on disk, exact standardized URL matching takes strict
+    /// precedence over `bundleIdentifier` so multiple copies/versions of the same bundle ID never collide.
+    nonisolated static func matchesApplication(
+        appBundleURL: URL?,
+        appBundleIdentifier: String?,
+        cardAppPath: String?,
+        cardBundleIdentifier: String?,
+        cardAppPathExists: Bool
+    ) -> Bool {
+        if let path = cardAppPath, !path.isEmpty {
+            let expectedURL = URL(fileURLWithPath: path).standardizedFileURL
+            if let actualURL = appBundleURL?.standardizedFileURL, actualURL == expectedURL {
+                return true
+            }
+            if cardAppPathExists {
+                return false
+            }
+        }
+        if let bid = cardBundleIdentifier, !bid.isEmpty, appBundleIdentifier == bid {
+            return true
+        }
+        return false
+    }
+
+    private func appMatchesCard(_ app: NSRunningApplication, _ card: CardItem) -> Bool {
+        let pathExists = card.appPath.map { !$0.isEmpty && FileManager.default.fileExists(atPath: $0) } ?? false
+        return Self.matchesApplication(
+            appBundleURL: app.bundleURL,
+            appBundleIdentifier: app.bundleIdentifier,
+            cardAppPath: card.appPath,
+            cardBundleIdentifier: card.bundleIdentifier,
+            cardAppPathExists: pathExists
+        )
+    }
+
+    private func matchingRunningPIDs(for card: CardItem) -> Set<pid_t> {
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        return Set(
+            NSWorkspace.shared.runningApplications
+                .filter { !$0.isTerminated && $0.processIdentifier != selfPID && appMatchesCard($0, card) }
+                .map(\.processIdentifier)
+        )
+    }
+
     private func application(for card: CardItem) -> NSRunningApplication? {
         if let app = slots[card.id]?.app, !app.isTerminated { return app }
         if let cached = cachedApps[card.id], !cached.isTerminated { return cached }
         if missingAppIDs.contains(card.id) { return nil }
-        if let id = card.bundleIdentifier, !id.isEmpty,
-           let app = NSRunningApplication.runningApplications(withBundleIdentifier: id).first(where: { !$0.isTerminated }) {
-            cachedApps[card.id] = app
-            return app
-        }
-        if let path = card.appPath {
+        if let path = card.appPath, !path.isEmpty {
             let url = URL(fileURLWithPath: path).standardizedFileURL
             if let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleURL?.standardizedFileURL == url && !$0.isTerminated }) {
                 cachedApps[card.id] = app
                 return app
             }
+            if FileManager.default.fileExists(atPath: path) {
+                missingAppIDs.insert(card.id)
+                return nil
+            }
+        }
+        if let id = card.bundleIdentifier, !id.isEmpty,
+           let app = NSRunningApplication.runningApplications(withBundleIdentifier: id).first(where: { !$0.isTerminated }) {
+            cachedApps[card.id] = app
+            return app
         }
         missingAppIDs.insert(card.id)
         return nil
     }
 
     private func terminated(_ app: NSRunningApplication) {
-        hiddenByUs.removeValue(forKey: app.processIdentifier)
-        lastUnhideRequest.removeValue(forKey: app.processIdentifier)
+        let pid = app.processIdentifier
+        hiddenByUs.removeValue(forKey: pid)
+        lastUnhideRequest.removeValue(forKey: pid)
+        var terminatedIDs = Set<UUID>()
         for (id, cached) in cachedApps where cached == app {
             cachedApps.removeValue(forKey: id)
             cachedWindowChoices.removeValue(forKey: id)
+            cachedWindowHandles.removeValue(forKey: id)
+            lastWindowChoiceProbe.removeValue(forKey: id)
+            terminatedIDs.insert(id)
+        }
+        for (id, slot) in slots where slot.app == app {
+            terminatedIDs.insert(id)
+        }
+        for card in cards where appMatchesCard(app, card) {
+            terminatedIDs.insert(card.id)
+        }
+        for id in terminatedIDs {
+            popped.remove(id)
+            cachedWindowChoices.removeValue(forKey: id)
+            cachedWindowHandles.removeValue(forKey: id)
             lastWindowChoiceProbe.removeValue(forKey: id)
         }
         missingAppIDs.removeAll()
@@ -436,6 +509,9 @@ final class DesktopEngine {
             slot.message = nil
             slot.app = nil
             slot.cachedWindow = nil
+        }
+        if !terminatedIDs.isEmpty {
+            onAppTerminated?(Array(terminatedIDs), pid)
         }
     }
 
@@ -474,10 +550,15 @@ final class DesktopEngine {
     }
 
     struct WindowChoice: Identifiable, Equatable {
+        let id: String
         let index: Int
         let title: String
         let isSelected: Bool
-        var id: Int { index }
+    }
+
+    /// Pure identity matcher so closing one window never redirects a menu click to an unrelated window at the old index.
+    nonisolated static func resolveWindowChoiceIndex(targetID: String, liveIDs: [String]) -> Int? {
+        liveIDs.firstIndex(of: targetID)
     }
 
     /// Instant O(1) read of cached window list — zero MainActor AX IPCs during SwiftUI body evaluation.
@@ -486,20 +567,22 @@ final class DesktopEngine {
     }
 
     /// Asynchronously refreshes multi-window choices off the MainActor (throttled to 3s per card).
-    func refreshWindowChoicesAsync(for card: CardItem) {
+    func refreshWindowChoicesAsync(for card: CardItem, force: Bool = false) {
         guard card.kind == .desktopApp, AXIsProcessTrusted(), let app = application(for: card) else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        if let last = lastWindowChoiceProbe[card.id], now - last < 3.0 { return }
+        if !force, let last = lastWindowChoiceProbe[card.id], now - last < 3.0 { return }
         lastWindowChoiceProbe[card.id] = now
         let pid = app.processIdentifier
         let cardID = card.id
         let cardName = card.name
         let current = slots[cardID]?.window ?? slots[cardID]?.cachedWindow
+        let existingHandles = cachedWindowHandles[cardID] ?? [:]
         windowChoiceQueue.async { [weak self] in
             let axApp = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(axApp, 0.15)
             guard let list = DesktopAX.attribute(axApp, kAXWindowsAttribute) as? [AXUIElement] else { return }
             var choices: [WindowChoice] = []
+            var handles: [String: AXUIElement] = [:]
             var idx = 0
             for win in list {
                 AXUIElementSetMessagingTimeout(win, 0.1)
@@ -508,12 +591,27 @@ final class DesktopEngine {
                       DesktopAX.frame(win) != nil else { continue }
                 let rawTitle = (DesktopAX.attribute(win, kAXTitleAttribute) as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let label = rawTitle.isEmpty ? "\(cardName) 窗口 \(idx + 1)" : rawTitle
+                let stableID: String = {
+                    if let matched = existingHandles.first(where: { CFEqual($0.value, win) }) {
+                        return matched.key
+                    }
+                    let base = "\(pid)-\(CFHash(win))"
+                    var candidate = base
+                    var suffix = 1
+                    while handles[candidate] != nil {
+                        candidate = "\(base)-\(suffix)"
+                        suffix += 1
+                    }
+                    return candidate
+                }()
                 let selected = current.map { CFEqual($0, win) } ?? false
-                choices.append(WindowChoice(index: idx, title: label, isSelected: selected))
+                choices.append(WindowChoice(id: stableID, index: idx, title: label, isSelected: selected))
+                handles[stableID] = win
                 idx += 1
             }
             Task { @MainActor [weak self] in
                 guard let self, !self.stopped else { return }
+                self.cachedWindowHandles[cardID] = handles
                 if self.cachedWindowChoices[cardID] != choices {
                     self.cachedWindowChoices[cardID] = choices
                     self.onChange?()
@@ -522,21 +620,34 @@ final class DesktopEngine {
         }
     }
 
-    func selectWindow(for card: CardItem, index: Int, rect: CGRect) {
-        guard card.kind == .desktopApp, AXIsProcessTrusted(), let app = application(for: card) else { return }
+    @discardableResult
+    func selectWindow(for card: CardItem, choiceID: String, rect: CGRect) -> Bool {
+        guard card.kind == .desktopApp, AXIsProcessTrusted(), let app = application(for: card) else { return false }
+        guard let expected = cachedWindowHandles[card.id]?[choiceID] else {
+            refreshWindowChoicesAsync(for: card, force: true)
+            return false
+        }
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(axApp, 0.2)
-        guard let list = DesktopAX.attribute(axApp, kAXWindowsAttribute) as? [AXUIElement] else { return }
-        var standards: [AXUIElement] = []
+        guard let list = DesktopAX.attribute(axApp, kAXWindowsAttribute) as? [AXUIElement] else {
+            refreshWindowChoicesAsync(for: card, force: true)
+            return false
+        }
+        var chosen: AXUIElement?
         for win in list {
             AXUIElementSetMessagingTimeout(win, 0.15)
             guard DesktopAX.attribute(win, kAXRoleAttribute) as? String == kAXWindowRole,
                   DesktopAX.attribute(win, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
                   DesktopAX.frame(win) != nil else { continue }
-            standards.append(win)
+            if CFEqual(win, expected) {
+                chosen = win
+                break
+            }
         }
-        guard standards.indices.contains(index) else { return }
-        let chosen = standards[index]
+        guard let chosen else {
+            refreshWindowChoicesAsync(for: card, force: true)
+            return false
+        }
         let slot = slots[card.id] ?? Slot()
         slot.stop()
         slot.ticket = DockTicket()
@@ -550,9 +661,11 @@ final class DesktopEngine {
         slots[card.id] = slot
         popped.remove(card.id)
         unhide(app)
-        beginActivation(app)
+        beginActivation(app, cardID: card.id)
         schedulePlacement(slot, card: card)
+        refreshWindowChoicesAsync(for: card, force: true)
         onChange?()
+        return true
     }
 
     private func fail(_ slot: Slot, _ message: String) {
@@ -570,6 +683,9 @@ final class DesktopEngine {
         hiddenByUs[app.processIdentifier] = app
         lastUnhideRequest.removeValue(forKey: app.processIdentifier)
         app.hide()
+        if let probe = onSwitchStage, let card = cards.first(where: { appMatchesCard(app, $0) }) {
+            probe(card.id, .oldHidden, ProcessInfo.processInfo.systemUptime)
+        }
     }
 
     private func unhide(_ app: NSRunningApplication) {
@@ -692,7 +808,20 @@ final class DesktopEngine {
         }
     }
 
-    func present(_ card: CardItem, rect: CGRect, focus: Bool) {
+    /// Pure decision rule for late `openApplication` arrivals after a user called `quit` during `.launching`.
+    nonisolated static func shouldTerminateLateColdLaunch(
+        cancelledGeneration: UInt64?,
+        launchGeneration: UInt64,
+        arrivedPID: pid_t,
+        selfPID: pid_t,
+        preExistingPIDs: Set<pid_t>
+    ) -> Bool {
+        guard let cancelledGeneration, cancelledGeneration == launchGeneration else { return false }
+        guard arrivedPID != selfPID else { return false }
+        return !preExistingPIDs.contains(arrivedPID)
+    }
+
+    func present(_ card: CardItem, rect: CGRect, focus: Bool, allowLaunch: Bool = true) {
         guard card.kind == .desktopApp, !stopped, !stageSuspended, visible.contains(card.id), !popped.contains(card.id) else { return }
         if focus { cancelFocusRequests() }
         let slot = slots[card.id] ?? Slot()
@@ -710,8 +839,17 @@ final class DesktopEngine {
         }
         if slot.state == .docked, let app = slot.app, !app.isTerminated, slot.window != nil {
             unhide(app)
-            if focus { beginActivation(app) }
+            if focus { beginActivation(app, cardID: card.id) }
             schedulePlacement(slot, card: card)
+            return
+        }
+
+        let existingApp = application(for: card)
+        if existingApp == nil && !allowLaunch {
+            slot.stop()
+            slot.state = .idle
+            slot.message = nil
+            onChange?()
             return
         }
 
@@ -728,7 +866,6 @@ final class DesktopEngine {
             guard !Task.isCancelled, let self, let slot, ticket.isActive else { return }
             self.fail(slot, "等待主窗口超时。请在应用里打开一个标准窗口，然后点归位。")
         }
-        let existingApp = application(for: card)
         if slot.cachedWindow == nil || existingApp == nil { onChange?() }
         if let app = existingApp {
             guard app.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
@@ -737,7 +874,7 @@ final class DesktopEngine {
             }
             if let cached = slot.cachedWindow, slot.app == app {
                 unhide(app)
-                if focus { beginActivation(app) }
+                if focus { beginActivation(app, cardID: card.id) }
                 slot.window = cached
                 schedulePlacement(slot, card: card, recoverCachedWindow: true)
             } else {
@@ -749,12 +886,37 @@ final class DesktopEngine {
             fail(slot, "未找到可托管的应用，请在卡片设置中重新选择。")
             return
         }
+        let nextGen = (launchGeneration[card.id] ?? 0) &+ 1
+        launchGeneration[card.id] = nextGen
+        let preExistingPIDs = matchingRunningPIDs(for: card)
+        cancelledColdLaunch.removeValue(forKey: card.id)
+        activeColdLaunch[card.id] = (generation: nextGen, preExistingPIDs: preExistingPIDs)
+
         let config = NSWorkspace.OpenConfiguration()
         config.activates = false
         config.arguments = card.arguments
         NSWorkspace.shared.openApplication(at: url, configuration: config) { [weak self] app, error in
             Task { @MainActor in
                 guard let self, !self.stopped else { return }
+                if self.activeColdLaunch[card.id]?.generation == nextGen {
+                    self.activeColdLaunch.removeValue(forKey: card.id)
+                }
+                if let app,
+                   let cancelled = self.cancelledColdLaunch[card.id],
+                   Self.shouldTerminateLateColdLaunch(
+                       cancelledGeneration: cancelled.generation,
+                       launchGeneration: nextGen,
+                       arrivedPID: app.processIdentifier,
+                       selfPID: ProcessInfo.processInfo.processIdentifier,
+                       preExistingPIDs: cancelled.preExistingPIDs
+                   ) {
+                    self.cancelledColdLaunch.removeValue(forKey: card.id)
+                    self.hiddenByUs.removeValue(forKey: app.processIdentifier)
+                    self.waitingToHide.removeValue(forKey: app.processIdentifier)
+                    app.terminate()
+                    self.onChange?()
+                    return
+                }
                 guard ticket.isActive, let slot = self.slots[card.id], slot.ticket === ticket else {
                     // A late cold launch must never claim keyboard focus or reveal an old slot.
                     self.updateHiding()
@@ -802,8 +964,9 @@ final class DesktopEngine {
         }
     }
 
-    private func beginActivation(_ app: NSRunningApplication) {
+    private func beginActivation(_ app: NSRunningApplication, cardID: UUID? = nil) {
         lastInternalActivation = ProcessInfo.processInfo.systemUptime
+        if let cardID { onSwitchStage?(cardID, .focusIssued, lastInternalActivation) }
         guard !app.isActive else { return }
         if NSApp.isActive {
             NSApp.yieldActivation(to: app)
@@ -822,10 +985,7 @@ final class DesktopEngine {
         guard front.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
         if let matched = cards.first(where: { card in
             guard card.kind == .desktopApp, !visible.contains(card.id), !popped.contains(card.id) else { return false }
-            if let bid = card.bundleIdentifier, !bid.isEmpty, front.bundleIdentifier == bid { return true }
-            if let path = card.appPath, let url = front.bundleURL?.standardizedFileURL,
-               URL(fileURLWithPath: path).standardizedFileURL == url { return true }
-            return false
+            return appMatchesCard(front, card)
         }) {
             onExternalActivate?(matched.id)
         }
@@ -948,6 +1108,7 @@ final class DesktopEngine {
                 slot.message = placed.message
                 slot.timeout?.cancel()
                 slot.timeout = nil
+                self.onSwitchStage?(card.id, .placed, ProcessInfo.processInfo.systemUptime)
                 if let wid = slot.cgWindowID {
                     self.onWindowDocked?(card.id, wid)
                 }
@@ -1360,7 +1521,13 @@ final class DesktopEngine {
     }
 
     func quit(_ card: CardItem) {
-        if let app = application(for: card) {
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        if let pending = activeColdLaunch[card.id] {
+            cancelledColdLaunch[card.id] = pending
+        }
+        settlingLaunches.removeValue(forKey: card.id)?.cancel()
+        let running = application(for: card)
+        if let app = running, app.processIdentifier != selfPID {
             hiddenByUs.removeValue(forKey: app.processIdentifier)
             waitingToHide.removeValue(forKey: app.processIdentifier)
         }
@@ -1368,7 +1535,9 @@ final class DesktopEngine {
         slots[card.id]?.state = .idle
         slots[card.id]?.message = nil
         popped.remove(card.id)
-        application(for: card)?.terminate()
+        if let app = running, app.processIdentifier != selfPID {
+            app.terminate()
+        }
         onChange?()
     }
 

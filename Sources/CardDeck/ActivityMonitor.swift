@@ -16,17 +16,39 @@ struct CardTelemetry: Equatable {
     var activeWorkers: [String] = []
 }
 
+/// Explicit task lifecycle evidence state separated from stale/unknown silence.
+enum AgentProbeState: Equatable, Sendable {
+    case active
+    case completed
+    case idle
+    case unknown
+}
+
 /// Authoritative ground-truth task probe result read directly from an AI client's local runtime store.
 struct AgentProbeResult: Equatable, Sendable {
-    let isBusy: Bool
+    let state: AgentProbeState
     let taskTitle: String?
     let startedAt: Date?
+
+    var isBusy: Bool { state == .active }
+    var hasExplicitCompletion: Bool { state == .completed }
+
+    init(state: AgentProbeState, taskTitle: String?, startedAt: Date?) {
+        self.state = state
+        self.taskTitle = taskTitle
+        self.startedAt = startedAt
+    }
+
+    init(isBusy: Bool, taskTitle: String?, startedAt: Date?) {
+        self.state = isBusy ? .active : .idle
+        self.taskTitle = taskTitle
+        self.startedAt = startedAt
+    }
 }
 
 /// Accurate hybrid AI task detector:
 /// 1. Ground-truth runtime state readers for MiniMax Code (SQLite turn locks/sessions), Antigravity (brain transcript
-///    JSONL tail), and Codex (state_5.sqlite + rollout JSONL lifecycle events) — 0% Electron UI false positives and
-///    instant detection even for low-CPU cloud streaming tasks!
+///    JSONL tail), and Codex (state_5.sqlite + rollout JSONL lifecycle events) — gated by `readExternalTaskDetails`.
 /// 2. Zero-focus-false-positive Darwin process-tree worker + sustained compute detector for all other desktop AI apps.
 @MainActor
 final class ActivityMonitor {
@@ -34,6 +56,22 @@ final class ActivityMonitor {
     var onStatusChange: (() -> Void)?
     /// Fires when resource telemetry (CPU % / RAM MB) updates (drives HoverTaskHUD ONLY while visible).
     var onTelemetryChange: (() -> Void)?
+    /// When false, CardDeck NEVER opens external AI apps' local SQLite databases or JSONL logs.
+    var readExternalTaskDetails: Bool = true {
+        didSet {
+            guard !readExternalTaskDetails, oldValue != readExternalTaskDetails else { return }
+            var changed = false
+            for (id, var tel) in telemetryByCard where tel.taskTitle != nil {
+                tel.taskTitle = nil
+                telemetryByCard[id] = tel
+                changed = true
+            }
+            if changed {
+                onStatusChange?()
+                onTelemetryChange?()
+            }
+        }
+    }
     private(set) var telemetryByCard: [UUID: CardTelemetry] = [:]
     private(set) var busyCardIDs = Set<UUID>()
     private(set) var completedCardIDs = Set<UUID>()
@@ -156,6 +194,7 @@ final class ActivityMonitor {
             highStreak = 0
         } else {
             highStreak = 0
+            lowStreak = 0
         }
 
         if !currentlyBusy {
@@ -169,8 +208,8 @@ final class ActivityMonitor {
 
     // MARK: - Ground-Truth AI Runtime Probes (MiniMax Code, Antigravity, Codex)
 
-    nonisolated static func probeAuthoritativeState(bundleID: String?) -> AgentProbeResult? {
-        guard let bid = bundleID?.lowercased(), !bid.isEmpty else { return nil }
+    nonisolated static func probeAuthoritativeState(bundleID: String?, enabled: Bool = true) -> AgentProbeResult? {
+        guard enabled, let bid = bundleID?.lowercased(), !bid.isEmpty else { return nil }
         if bid.contains("minimax") {
             return probeMiniMaxRuntime()
         }
@@ -249,7 +288,7 @@ final class ActivityMonitor {
             }
         }
 
-        return AgentProbeResult(isBusy: false, taskTitle: nil, startedAt: nil)
+        return AgentProbeResult(state: .completed, taskTitle: nil, startedAt: nil)
     }
 
     /// Reads the tail of Antigravity's newest `transcript.jsonl` so idle chat NEVER false-triggers
@@ -273,21 +312,21 @@ final class ActivityMonitor {
                 newestFile = log
             }
         }
-        guard let newestFile else { return AgentProbeResult(isBusy: false, taskTitle: nil, startedAt: nil) }
+        guard let newestFile else { return AgentProbeResult(state: .idle, taskTitle: nil, startedAt: nil) }
         let age = Date().timeIntervalSince(newestMtime)
-        guard age <= 45.0 else {
-            return AgentProbeResult(isBusy: false, taskTitle: nil, startedAt: nil)
+        guard age <= 600.0 else {
+            return AgentProbeResult(state: .idle, taskTitle: nil, startedAt: nil)
         }
         guard let tail = readTailString(url: newestFile, maxBytes: 14_336) else {
-            return AgentProbeResult(isBusy: false, taskTitle: nil, startedAt: nil)
+            return AgentProbeResult(state: .unknown, taskTitle: nil, startedAt: nil)
         }
-        let busy = parseAntigravityTranscriptBusy(tail: tail, fileAgeSeconds: age)
-        return AgentProbeResult(isBusy: busy, taskTitle: nil, startedAt: nil)
+        let state = parseAntigravityTranscriptState(tail: tail, fileAgeSeconds: age)
+        return AgentProbeResult(state: state, taskTitle: nil, startedAt: nil)
     }
 
     /// Pure parser (unit-tested) for Antigravity's `transcript.jsonl` tail.
-    nonisolated static func parseAntigravityTranscriptBusy(tail: String, fileAgeSeconds: TimeInterval) -> Bool {
-        guard fileAgeSeconds <= 45.0 else { return false }
+    /// Separates active execution, explicit completion, idle, and stale/unknown silence, and skips unknown diagnostic records.
+    nonisolated static func parseAntigravityTranscriptState(tail: String, fileAgeSeconds: TimeInterval) -> AgentProbeState {
         let lines = tail.split(whereSeparator: \.isNewline)
         for rawLine in lines.reversed() {
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -296,24 +335,32 @@ final class ActivityMonitor {
             let type = (obj["type"] as? String) ?? ""
             let status = (obj["status"] as? String) ?? ""
             if status == "RUNNING" || status == "PENDING" || status == "IN_PROGRESS" {
-                return true
+                return fileAgeSeconds <= 300.0 ? .active : .unknown
             }
             if type == "PLANNER_RESPONSE" {
                 let toolCalls = obj["tool_calls"] as? [[String: Any]]
                 let hasToolCalls = (toolCalls?.isEmpty == false)
-                // Final assistant reply without tool calls = turn finished, user is idle in chat!
+                // Final assistant reply without tool calls = explicit completion!
                 if status == "DONE" && !hasToolCalls {
-                    return false
+                    return .completed
                 }
-                return hasToolCalls && fileAgeSeconds <= 35.0
+                if hasToolCalls {
+                    return fileAgeSeconds <= 300.0 ? .active : .unknown
+                }
+                return .idle
             }
             if type == "USER_INPUT" || type == "GENERIC" {
                 // Waiting for model response or tool output just returned to model
-                return fileAgeSeconds <= 35.0
+                return fileAgeSeconds <= 90.0 ? .active : .unknown
             }
-            return false
+            // Unknown or diagnostic record types: keep scanning backwards for the latest real lifecycle event.
+            continue
         }
-        return false
+        return .idle
+    }
+
+    nonisolated static func parseAntigravityTranscriptBusy(tail: String, fileAgeSeconds: TimeInterval) -> Bool {
+        parseAntigravityTranscriptState(tail: tail, fileAgeSeconds: fileAgeSeconds) == .active
     }
 
     /// Reads Codex's newest active rollout JSONL via `~/.codex/state_5.sqlite` for exact `task_started` vs `task_complete`.
@@ -339,6 +386,8 @@ final class ActivityMonitor {
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
         defer { sqlite3_finalize(stmt) }
 
+        var sawExplicitCompletion = false
+        var sawUnknown = false
         while sqlite3_step(stmt) == SQLITE_ROW {
             let title = sqlite3_column_text(stmt, 0).map { String(cString: $0) }
             guard let rolloutPath = sqlite3_column_text(stmt, 1).map({ String(cString: $0) }),
@@ -347,18 +396,31 @@ final class ActivityMonitor {
             guard let attrs = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
                   let mtime = attrs.contentModificationDate else { continue }
             let age = Date().timeIntervalSince(mtime)
-            guard age <= 45.0 else { continue }
-            if let tail = readTailString(url: url, maxBytes: 16_384),
-               parseCodexRolloutBusy(tail: tail, fileAgeSeconds: age) {
-                return AgentProbeResult(isBusy: true, taskTitle: title?.isEmpty == false ? title : nil, startedAt: nil)
+            guard age <= 600.0 else { continue }
+            if let tail = readTailString(url: url, maxBytes: 16_384) {
+                let st = parseCodexRolloutState(tail: tail, fileAgeSeconds: age)
+                switch st {
+                case .active:
+                    return AgentProbeResult(state: .active, taskTitle: title?.isEmpty == false ? title : nil, startedAt: nil)
+                case .completed:
+                    sawExplicitCompletion = true
+                case .unknown:
+                    sawUnknown = true
+                case .idle:
+                    break
+                }
             }
         }
-        return AgentProbeResult(isBusy: false, taskTitle: nil, startedAt: nil)
+        if sawUnknown && !sawExplicitCompletion {
+            return AgentProbeResult(state: .unknown, taskTitle: nil, startedAt: nil)
+        }
+        return AgentProbeResult(state: sawExplicitCompletion ? .completed : .idle, taskTitle: nil, startedAt: nil)
     }
 
     /// Pure parser (unit-tested) for Codex rollout JSONL lifecycle events (`task_started` vs `task_complete` / `turn_aborted`).
-    nonisolated static func parseCodexRolloutBusy(tail: String, fileAgeSeconds: TimeInterval) -> Bool {
-        guard fileAgeSeconds <= 45.0 else { return false }
+    /// Metadata-only rollouts (`session_meta`) NEVER trigger `.active`; long quiet runs keep `.active` up to 5 minutes
+    /// and downgrade to `.unknown` (never false `.completed`) if stale without a terminal completion marker.
+    nonisolated static func parseCodexRolloutState(tail: String, fileAgeSeconds: TimeInterval) -> AgentProbeState {
         let lines = tail.split(whereSeparator: \.isNewline)
         for rawLine in lines.reversed() {
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -368,15 +430,18 @@ final class ActivityMonitor {
             if type == "event_msg", let payload = obj["payload"] as? [String: Any],
                let pType = payload["type"] as? String {
                 if pType == "task_complete" || pType == "turn_aborted" || pType == "turn_complete" {
-                    return false
+                    return .completed
                 }
-                if pType == "task_started" || pType == "turn_started" || pType == "agent_reasoning" || pType == "exec_command_begin" {
-                    return true
+                if pType == "task_started" || pType == "turn_started" || pType == "agent_reasoning" || pType == "exec_command_begin" || pType == "function_call" {
+                    return fileAgeSeconds <= 300.0 ? .active : .unknown
                 }
             }
         }
-        // Recent active writes (< 12s) with no terminal completion marker in tail
-        return fileAgeSeconds <= 12.0
+        return .idle
+    }
+
+    nonisolated static func parseCodexRolloutBusy(tail: String, fileAgeSeconds: TimeInterval) -> Bool {
+        parseCodexRolloutState(tail: tail, fileAgeSeconds: fileAgeSeconds) == .active
     }
 
     private nonisolated static func readTailString(url: URL, maxBytes: Int) -> String? {
@@ -412,9 +477,10 @@ final class ActivityMonitor {
         }
 
         pollTickCount &+= 1
+        let readExternalDetails = self.readExternalTaskDetails
         // Run full-system `proc_listallpids` process-tree scan every 2nd tick (4.0s) unless a target lacks
-        // an authoritative runtime probe; authoritative SQLite/JSONL probes still run every 2.0s at <0.5ms!
-        let needsFullTreeScan = (pollTickCount % 2 == 1) || targets.contains(where: { t in
+        // an authoritative runtime probe (or external detail reads are disabled).
+        let needsFullTreeScan = (pollTickCount % 2 == 1) || !readExternalDetails || targets.contains(where: { t in
             let bid = t.bundlePrefix?.lowercased() ?? ""
             return !bid.contains("minimax") && !bid.contains("antigravity") && !bid.contains("codex") && !bid.contains("openai")
         })
@@ -483,7 +549,7 @@ final class ActivityMonitor {
                     }
                 }
 
-                let probe = Self.probeAuthoritativeState(bundleID: target.bundlePrefix)
+                let probe = Self.probeAuthoritativeState(bundleID: target.bundlePrefix, enabled: readExternalDetails)
                 readings.append(Reading(
                     id: target.id,
                     isFrontActive: target.isFrontActive,
@@ -549,7 +615,10 @@ final class ActivityMonitor {
                         } else if nowBusy, let authStart = r.authoritative?.startedAt, state.startedAt == nil {
                             state.startedAt = authStart
                         } else if wasBusy && !nowBusy {
-                            if let started = state.startedAt {
+                            // Only emit the green "已完成" completion signal when we have explicit completion evidence
+                            // (or CPU/worker fallback drop); stale/unknown silence downgrades without false completion!
+                            let canMarkCompleted = r.authoritative?.hasExplicitCompletion ?? true
+                            if canMarkCompleted, let started = state.startedAt {
                                 let dur = Date().timeIntervalSince(started)
                                 if dur >= 2.5 {
                                     state.lastDuration = dur
@@ -637,18 +706,25 @@ final class ActivityMonitor {
         return (UInt64(Double(ticks) * ratio), info.pti_resident_size)
     }
 
-    private nonisolated static func buildProcessMaps() -> ([pid_t: [pid_t]], [pid_t: String]) {
-        let count = proc_listallpids(nil, 0)
-        guard count > 0 else { return ([:], [:]) }
-        var pids = [pid_t](repeating: 0, count: Int(count) + 64)
-        let bytes = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
-        let actual = Int(bytes) / MemoryLayout<pid_t>.size
-        guard actual > 0 else { return ([:], [:]) }
+    /// Returns all active system PIDs via Darwin `proc_listallpids`.
+    /// Note: on macOS, `proc_listallpids(&buf, byteSize)` returns the **number of PIDs** filled (NOT bytes!).
+    nonisolated static func allSystemPIDs() -> [pid_t] {
+        let estimated = proc_listallpids(nil, 0)
+        guard estimated > 0 else { return [] }
+        var pids = [pid_t](repeating: 0, count: Int(estimated) + 128)
+        let returnedCount = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+        let actual = min(Int(returnedCount), pids.count)
+        guard actual > 0 else { return [] }
+        return Array(pids[0..<actual])
+    }
+
+    nonisolated static func buildProcessMaps() -> ([pid_t: [pid_t]], [pid_t: String]) {
+        let pids = allSystemPIDs()
+        guard !pids.isEmpty else { return ([:], [:]) }
         var map: [pid_t: [pid_t]] = [:]
         var names: [pid_t: String] = [:]
         let bsdSize = Int32(MemoryLayout<proc_bsdshortinfo>.size)
-        for i in 0..<actual {
-            let pid = pids[i]
+        for pid in pids {
             guard pid > 1 else { continue }
             var bsd = proc_bsdshortinfo()
             if proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &bsd, bsdSize) == bsdSize {

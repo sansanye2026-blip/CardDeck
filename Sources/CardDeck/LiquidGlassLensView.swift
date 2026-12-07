@@ -178,7 +178,39 @@ final class MetalLiquidLensNSView: NSView {
     private var shouldRenderDroplet: Bool {
         guard !isReordering && !isReorderingExternally else { return false }
         if isPressed || pendingSelectTargetID != nil { return true }
-        return activeID != nil && hasInitialized
+        guard let activeID, hasInitialized else { return false }
+        return slots.contains(where: { $0.id == activeID })
+    }
+
+    private var reduceMotion: Bool {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    /// Pure hit/release resolver:
+    /// - Tap selects the tapped slot (if inside expanded track bounds).
+    /// - Drag released outside the card track (`±36pt` margin) cancels selection (`nil`) instead of firing the last card.
+    nonisolated static func resolvedReleaseSlot(
+        at local: CGPoint,
+        slots: [LiquidLensSlot],
+        horizontal: Bool,
+        wasTap: Bool,
+        pressedSlotID: UUID?
+    ) -> LiquidLensSlot? {
+        guard !slots.isEmpty else { return nil }
+        var trackBounds = slots[0].frame
+        for slot in slots.dropFirst() {
+            trackBounds = trackBounds.union(slot.frame)
+        }
+        let cancelFence = trackBounds.insetBy(dx: -36, dy: -36)
+        guard cancelFence.contains(local) else { return nil }
+        if wasTap, let pressedSlotID, let pressed = slots.first(where: { $0.id == pressedSlotID }) {
+            return pressed
+        }
+        return slots.min { a, b in
+            let da = horizontal ? abs(a.frame.midX - local.x) : abs(a.frame.midY - local.y)
+            let db = horizontal ? abs(b.frame.midX - local.x) : abs(b.frame.midY - local.y)
+            return da < db
+        }
     }
 
     private func installMouseMonitorIfNeeded() {
@@ -289,55 +321,70 @@ final class MetalLiquidLensNSView: NSView {
             }
 
             isPressed = false
+            let releasedFromID = pressedSlotID
             pressedSlotID = nil
-            let target = nearestSlot(to: local)
             let wasTap = !didDrag
             didDrag = false
+            let target = Self.resolvedReleaseSlot(
+                at: local,
+                slots: slots,
+                horizontal: horizontal,
+                wasTap: wasTap,
+                pressedSlotID: releasedFromID
+            )
 
             if let target {
                 baseSlotSize = target.frame.size
                 tgtCenter = CGPoint(x: target.frame.midX, y: target.frame.midY)
                 let dist = hypot(tgtCenter.x - curCenter.x, tgtCenter.y - curCenter.y)
-                if wasTap && (target.id != activeID || dist > 10) {
-                    glideBoostUntil = ProcessInfo.processInfo.systemUptime + (dist > 60 ? 0.24 : 0.18)
+                if reduceMotion {
+                    curCenter = tgtCenter
+                    velCenter = .zero
+                    curMotion = 0
+                    curStretch = 0
+                    curSize = desiredSize(forMotion: 0)
+                    stopDisplayLink()
+                    drawFrame()
+                } else {
+                    if wasTap && (target.id != activeID || dist > 10) {
+                        glideBoostUntil = ProcessInfo.processInfo.systemUptime + (dist > 60 ? 0.24 : 0.18)
+                    }
+                    settledCaptureWork?.cancel()
+                    startDisplayLink()
+                    drawFrame()
                 }
-                settledCaptureWork?.cancel()
-                startDisplayLink()
-                drawFrame()
 
                 if wasTap || target.id != activeID {
                     let split = event.modifierFlags.contains(.option)
                     let targetID = target.id
                     pendingSelectWork?.cancel()
-                    pendingSelectTargetID = targetID
-
-                    // Let the 120Hz Metal GPU water droplet complete its primary glide BEFORE invoking WindowServer
-                    // Electron window unhide/hide/activate — eliminating mid-flight stalls on both adjacent & far switches!
-                    let handoffDelay: TimeInterval
-                    if targetID == activeID {
-                        handoffDelay = 0.0
-                    } else if wasTap {
-                        handoffDelay = dist > 65 ? 0.150 : 0.090
-                    } else {
-                        // Already scrubbed directly onto the target icon — switch immediately!
-                        handoffDelay = 0.0
-                    }
-
-                    let work = DispatchWorkItem { [weak self] in
-                        guard let self else { return }
-                        self.pendingSelectWork = nil
-                        self.pendingSelectTargetID = nil
-                        self.onSelectCard?(targetID, split)
-                    }
-                    pendingSelectWork = work
-                    if handoffDelay > 0 {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + handoffDelay, execute: work)
-                    } else {
-                        DispatchQueue.main.async(execute: work)
-                    }
+                    pendingSelectWork = nil
+                    pendingSelectTargetID = nil
+                    // Fire selection immediately (0ms artificial delay) in parallel with the 120Hz Metal droplet glide!
+                    SwitchPerfTracer.mark("input_mouse_up", cardID: targetID)
+                    onSelectCard?(targetID, split)
                 }
             } else {
-                startDisplayLink()
+                // Drag released outside track bounds: cancel selection and return droplet to current active card.
+                if let activeSlot = slots.first(where: { $0.id == activeID }) {
+                    baseSlotSize = activeSlot.frame.size
+                    tgtCenter = CGPoint(x: activeSlot.frame.midX, y: activeSlot.frame.midY)
+                    if reduceMotion {
+                        curCenter = tgtCenter
+                        velCenter = .zero
+                        curMotion = 0
+                        curStretch = 0
+                        curSize = desiredSize(forMotion: 0)
+                        stopDisplayLink()
+                        drawFrame()
+                    } else {
+                        startDisplayLink()
+                    }
+                } else {
+                    hasInitialized = false
+                    stopDisplayLink()
+                    clearDrawable()
+                }
             }
             return nil
 
@@ -535,10 +582,13 @@ final class MetalLiquidLensNSView: NSView {
         if let activeSlot = slots.first(where: { $0.id == desiredID }) {
             baseSlotSize = activeSlot.frame.size
             let activeCenter = CGPoint(x: activeSlot.frame.midX, y: activeSlot.frame.midY)
-            if !hasInitialized && activeSlot.frame.width > 1 && activeSlot.frame.height > 1 {
+            if (!hasInitialized || reduceMotion) && activeSlot.frame.width > 1 && activeSlot.frame.height > 1 {
                 hasInitialized = true
                 curCenter = activeCenter
                 tgtCenter = activeCenter
+                velCenter = .zero
+                curMotion = 0
+                curStretch = 0
                 curSize = desiredSize(forMotion: 0)
             } else if !isPressed {
                 tgtCenter = activeCenter
@@ -546,8 +596,14 @@ final class MetalLiquidLensNSView: NSView {
                     glideBoostUntil = max(glideBoostUntil, ProcessInfo.processInfo.systemUptime + 0.22)
                 }
             }
-        } else if activeID == nil && !isPressed && pendingSelectTargetID == nil {
+        } else if !isPressed && pendingSelectTargetID == nil {
+            // Active card is nil OR filtered out of the visible card track (e.g. group / showRunningOnly filter):
+            // immediately hide/clear the droplet so it never hovers over a stale slot!
             hasInitialized = false
+            velCenter = .zero
+            curMotion = 0
+            curStretch = 0
+            stopDisplayLink()
             clearDrawable()
         }
 

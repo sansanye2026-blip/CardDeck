@@ -31,7 +31,7 @@ struct PreferenceTests {
             #expect(store.config.draft == "保留草稿")
             #expect(store.config.snippets.contains { $0.content == "保留草稿" })
             let migrated = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
-            #expect(migrated["version"] as? Int == 9)
+            #expect(migrated["version"] as? Int == DeckConfig.currentVersion)
             #expect(migrated["followExternal"] as? Bool == true)
             #expect(migrated["hoverExpand"] as? Bool == false)
             #expect(!store.config.restoreLastSessionOnLaunch)

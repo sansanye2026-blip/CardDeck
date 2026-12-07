@@ -1,20 +1,134 @@
 import AppKit
 import SwiftUI
 
+/// Pure, deterministic hover state machine preventing:
+/// 1) stale `A-exit` after `B-enter` from closing B,
+/// 2) fade-out re-entry races that leave an invisible panel ordered on screen,
+/// 3) row-enter arriving before HUD-exit from prematurely dismissing the panel.
+struct HoverHUDStateMachine: Equatable {
+    private(set) var hoveredRowID: UUID?
+    private(set) var pointerInHUD = false
+    private(set) var activeCardID: UUID?
+    private(set) var isVisible = false
+    private(set) var isPanelOrdered = false
+    private(set) var generation: UInt64 = 0
+
+    enum Action: Equatable {
+        case none
+        case scheduleShow(cardID: UUID, generation: UInt64)
+        case showImmediately(cardID: UUID, generation: UInt64)
+        case switchCard(cardID: UUID, generation: UInt64)
+        case scheduleHide(generation: UInt64)
+        case beginFadeOut(generation: UInt64)
+        case orderOut
+    }
+
+    mutating func rowEntered(_ cardID: UUID) -> Action {
+        hoveredRowID = cardID
+        generation &+= 1
+        if isPanelOrdered && isVisible {
+            activeCardID = cardID
+            return .switchCard(cardID: cardID, generation: generation)
+        }
+        if isPanelOrdered && !isVisible {
+            // Re-entered while fading out: cancel orderOut and restore visibility immediately!
+            activeCardID = cardID
+            isVisible = true
+            return .showImmediately(cardID: cardID, generation: generation)
+        }
+        return .scheduleShow(cardID: cardID, generation: generation)
+    }
+
+    mutating func commitScheduledShow(cardID: UUID, expectedGeneration: UInt64) -> Bool {
+        guard generation == expectedGeneration, hoveredRowID == cardID else { return false }
+        activeCardID = cardID
+        isPanelOrdered = true
+        isVisible = true
+        return true
+    }
+
+    mutating func rowExited(_ cardID: UUID) -> Action {
+        guard hoveredRowID == cardID else {
+            // Stale exit for a previously hovered row after another row already took focus.
+            return .none
+        }
+        hoveredRowID = nil
+        guard !pointerInHUD else { return .none }
+        generation &+= 1
+        return isPanelOrdered ? .scheduleHide(generation: generation) : .none
+    }
+
+    mutating func hudEntered() -> Action {
+        pointerInHUD = true
+        generation &+= 1
+        if isPanelOrdered && !isVisible, let cardID = activeCardID {
+            isVisible = true
+            return .showImmediately(cardID: cardID, generation: generation)
+        }
+        return .none
+    }
+
+    mutating func hudExited() -> Action {
+        pointerInHUD = false
+        guard hoveredRowID == nil else { return .none }
+        generation &+= 1
+        return isPanelOrdered ? .scheduleHide(generation: generation) : .none
+    }
+
+    mutating func commitScheduledHide(expectedGeneration: UInt64) -> Action {
+        guard generation == expectedGeneration, hoveredRowID == nil, !pointerInHUD, isPanelOrdered else {
+            return .none
+        }
+        isVisible = false
+        return .beginFadeOut(generation: generation)
+    }
+
+    mutating func commitFadeOutComplete(expectedGeneration: UInt64) -> Action {
+        guard generation == expectedGeneration, !isVisible, hoveredRowID == nil, !pointerInHUD else {
+            return .none
+        }
+        isPanelOrdered = false
+        return .orderOut
+    }
+
+    mutating func hideImmediately() {
+        generation &+= 1
+        hoveredRowID = nil
+        pointerInHUD = false
+        isVisible = false
+        isPanelOrdered = false
+    }
+}
+
+/// Custom container whose `hitTest(_:)` returns `nil` outside the actual rendered card rect,
+/// so transparent blur/padding margins never intercept clicks on the sidebar or underlying windows.
+private final class PassthroughHUDContainerView: NSView {
+    var contentInset: CGFloat = HoverTaskHUD.canvasPadding
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        let cardRect = bounds.insetBy(dx: contentInset, dy: contentInset)
+        guard cardRect.contains(local) else { return nil }
+        return super.hitTest(point)
+    }
+}
+
 /// Floating native macOS HUD popover that slides and un-blurs smoothly beside any hovered sidebar icon
 /// with refined Apple/Linear-grade typography, live task progress, formatted CPU/RAM telemetry,
-/// multi-window quick jump, terminal preview, and understated action bar — with zero clipping.
+/// multi-window quick jump, terminal preview, and understated action bar — with zero sidebar overlap or click hijacking.
 @MainActor
 final class HoverTaskHUD {
-    /// Generous transparent margin around the card inside the panel (`36pt` > full shadow tail `~26pt`)
-    /// so multi-layer shadows and blur-in/scale animations fade to 0.000 alpha with ZERO rectangular edge cutoff!
-    static let canvasPadding: CGFloat = 36
+    /// Strictly smaller than `panelGap` (`10pt`) so `panel.frame` NEVER overlaps the sidebar (`4pt` clearance),
+    /// while native `panel.hasShadow = true` renders full-radius shadows completely outside hit-testable bounds.
+    static let canvasPadding: CGFloat = 6
+    static let panelGap: CGFloat = 10
     static let cardWidth: CGFloat = 292
 
     private let panel: DeckPanel
     private let state = HoverTaskHUDState()
+    private var machine = HoverHUDStateMachine()
     private var showWork: DispatchWorkItem?
     private var hideWork: DispatchWorkItem?
+    private var fadeOutWork: DispatchWorkItem?
     private var anchorRect = CGRect.zero
     private var railPosition: RailPosition = .left
     private var measuredCardHeight: CGFloat = 178
@@ -30,13 +144,13 @@ final class HoverTaskHUD {
         panel.isFloatingPanel = true
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        // Render crisp multi-layer continuous-corner shadow in SwiftUI inside `canvasPadding` so it never clips!
-        panel.hasShadow = false
+        // Native WindowServer shadow renders outside `panel.frame` with zero clipping and zero mouse interception.
+        panel.hasShadow = true
         panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         panel.isReleasedWhenClosed = false
         panel.animationBehavior = .none
-        panel.ignoresMouseEvents = false
+        panel.ignoresMouseEvents = true
     }
 
     func attach(controller: DeckController, store: ConfigStore) {
@@ -45,12 +159,7 @@ final class HoverTaskHUD {
             controller: controller,
             store: store,
             onPointerChanged: { [weak self] inside in
-                self?.state.pointerInHUD = inside
-                if inside {
-                    self?.hideWork?.cancel()
-                } else {
-                    self?.scheduleHide(delay: 0.16)
-                }
+                self?.handleHUDPointer(inside)
             },
             onMeasuredHeight: { [weak self] h in
                 guard let self, h > 40 else { return }
@@ -66,47 +175,111 @@ final class HoverTaskHUD {
         )
         let host = NSHostingView(rootView: root)
         host.sizingOptions = []
-        panel.contentView = host
+        host.translatesAutoresizingMaskIntoConstraints = false
+
+        let container = PassthroughHUDContainerView(frame: panel.contentView?.bounds ?? .zero)
+        container.contentInset = Self.canvasPadding
+        container.autoresizingMask = [.width, .height]
+        container.addSubview(host)
+        NSLayoutConstraint.activate([
+            host.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            host.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            host.topAnchor.constraint(equalTo: container.topAnchor),
+            host.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+        ])
+        panel.contentView = container
+    }
+
+    private func handleHUDPointer(_ inside: Bool) {
+        state.pointerInHUD = inside
+        let action = inside ? machine.hudEntered() : machine.hudExited()
+        applyMachineAction(action)
     }
 
     func hoverEntered(cardID: UUID, anchorScreenRect: CGRect, railPosition: RailPosition) {
-        hideWork?.cancel()
         self.anchorRect = anchorScreenRect
         self.railPosition = railPosition
         state.railPosition = railPosition
-
-        if panel.isVisible && state.visible {
-            // Already open: smoothly glide to the newly hovered card without closing!
-            if state.cardID != cardID {
-                state.cardID = cardID
-            }
-            positionPanel(animated: true)
-            return
-        }
-
-        showWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.state.cardID = cardID
-            self.state.visible = false
-            self.positionPanel(animated: false)
-            self.panel.alphaValue = 1
-            self.panel.orderFrontRegardless()
-            // Trigger silky blur-in + spring scale + slide entrance on the next runloop tick
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.panel.isVisible else { return }
-                self.positionPanel(animated: false)
-                self.state.visible = true
-            }
-        }
-        showWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
+        let action = machine.rowEntered(cardID)
+        applyMachineAction(action)
     }
 
     func hoverExited(cardID: UUID) {
-        if state.cardID == cardID || !panel.isVisible {
-            showWork?.cancel()
-            scheduleHide(delay: 0.20)
+        let action = machine.rowExited(cardID)
+        applyMachineAction(action)
+    }
+
+    private func applyMachineAction(_ action: HoverHUDStateMachine.Action) {
+        switch action {
+        case .none:
+            break
+        case .switchCard(let cardID, _):
+            showWork?.cancel(); hideWork?.cancel(); fadeOutWork?.cancel()
+            if state.cardID != cardID { state.cardID = cardID }
+            panel.ignoresMouseEvents = false
+            positionPanel(animated: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        case .showImmediately(let cardID, _):
+            showWork?.cancel(); hideWork?.cancel(); fadeOutWork?.cancel()
+            state.cardID = cardID
+            panel.ignoresMouseEvents = false
+            positionPanel(animated: false)
+            if !panel.isVisible { panel.orderFrontRegardless() }
+            state.visible = true
+            panel.invalidateShadow()
+        case .scheduleShow(let cardID, let gen):
+            showWork?.cancel(); hideWork?.cancel(); fadeOutWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.machine.commitScheduledShow(cardID: cardID, expectedGeneration: gen) else { return }
+                self.state.cardID = cardID
+                self.state.visible = false
+                self.positionPanel(animated: false)
+                self.panel.alphaValue = 1
+                self.panel.ignoresMouseEvents = false
+                self.panel.orderFrontRegardless()
+                self.panel.invalidateShadow()
+                if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                    self.state.visible = true
+                } else {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.machine.generation == gen, self.panel.isVisible else { return }
+                        self.positionPanel(animated: false)
+                        self.state.visible = true
+                        self.panel.invalidateShadow()
+                    }
+                }
+            }
+            showWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
+        case .scheduleHide(let gen):
+            showWork?.cancel(); hideWork?.cancel(); fadeOutWork?.cancel()
+            let delay: TimeInterval = state.pointerInHUD ? 0.16 : 0.20
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                let next = self.machine.commitScheduledHide(expectedGeneration: gen)
+                self.applyMachineAction(next)
+            }
+            hideWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        case .beginFadeOut(let gen):
+            fadeOutWork?.cancel()
+            // Immediately release mouse events the moment fade-out starts so invisible pixels NEVER block clicks!
+            panel.ignoresMouseEvents = true
+            state.visible = false
+            let fadeDuration: TimeInterval = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.0 : 0.18
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                let next = self.machine.commitFadeOutComplete(expectedGeneration: gen)
+                self.applyMachineAction(next)
+            }
+            fadeOutWork = work
+            if fadeDuration <= 0 {
+                work.perform()
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + fadeDuration, execute: work)
+            }
+        case .orderOut:
+            panel.ignoresMouseEvents = true
+            panel.orderOut(nil)
         }
     }
 
@@ -118,36 +291,49 @@ final class HoverTaskHUD {
     }
 
     func hideImmediately() {
-        showWork?.cancel()
-        hideWork?.cancel()
+        showWork?.cancel(); showWork = nil
+        hideWork?.cancel(); hideWork = nil
+        fadeOutWork?.cancel(); fadeOutWork = nil
+        machine.hideImmediately()
         state.visible = false
         state.pointerInHUD = false
+        panel.ignoresMouseEvents = true
         panel.orderOut(nil)
     }
 
-    private func scheduleHide(delay: TimeInterval) {
-        hideWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, !self.state.pointerInHUD else { return }
-            self.state.visible = false
-            // Let SwiftUI's silky blur-out + fade animation play out cleanly before ordering out
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.19) { [weak self] in
-                guard let self, !self.state.visible, !self.state.pointerInHUD else { return }
-                self.panel.orderOut(nil)
-            }
+    /// Computes the exact hovered item's anchor rect on screen:
+    /// - Vertical rails (`.left`/`.right`): locks horizontally to the rail and centers vertically on the hovered row.
+    /// - Top horizontal rail (`.top`): locks vertically to the rail and centers horizontally on the hovered icon (`itemExtent`),
+    ///   so the HUD appears directly beneath the hovered icon rather than always at the horizontal center of the bar.
+    nonisolated static func anchorScreenRect(
+        barFrame: CGRect,
+        railPosition: RailPosition,
+        pointer: CGPoint,
+        itemExtent: CGFloat
+    ) -> CGRect {
+        switch railPosition {
+        case .left, .right:
+            let anchorY = min(max(barFrame.minY + 12, pointer.y - itemExtent / 2), barFrame.maxY - itemExtent - 12)
+            return CGRect(x: barFrame.minX, y: anchorY, width: barFrame.width, height: itemExtent)
+        case .top:
+            let itemW = max(36, itemExtent)
+            let anchorX = min(max(barFrame.minX + 12, pointer.x - itemW / 2), barFrame.maxX - itemW - 12)
+            return CGRect(x: anchorX, y: barFrame.minY, width: itemW, height: barFrame.height)
         }
-        hideWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    private func positionPanel(animated: Bool) {
+    /// Pure panel frame geometry helper (also verified in unit tests to guarantee zero sidebar overlap).
+    static func panelFrame(
+        anchorRect: CGRect,
+        railPosition: RailPosition,
+        cardHeight: CGFloat,
+        screenVisibleBounds: CGRect
+    ) -> CGRect {
         let pad = Self.canvasPadding
-        let cardSize = CGSize(width: Self.cardWidth, height: measuredCardHeight)
+        let cardSize = CGSize(width: Self.cardWidth, height: cardHeight)
         let panelSize = CGSize(width: cardSize.width + pad * 2, height: cardSize.height + pad * 2)
-
-        let screen = NSScreen.screens.first { $0.frame.intersects(anchorRect) } ?? NSScreen.main
-        let bounds = (screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)).insetBy(dx: 8, dy: 8)
-        let gap: CGFloat = 10
+        let bounds = screenVisibleBounds.insetBy(dx: 8, dy: 8)
+        let gap = Self.panelGap
 
         var cardOrigin: CGPoint
         switch railPosition {
@@ -168,11 +354,22 @@ final class HoverTaskHUD {
         cardOrigin.x = min(max(bounds.minX, cardOrigin.x), bounds.maxX - cardSize.width).rounded()
         cardOrigin.y = min(max(bounds.minY, cardOrigin.y), bounds.maxY - cardSize.height).rounded()
 
-        let frame = CGRect(
+        return CGRect(
             x: cardOrigin.x - pad,
             y: cardOrigin.y - pad,
             width: panelSize.width,
             height: panelSize.height
+        )
+    }
+
+    private func positionPanel(animated: Bool) {
+        let screen = NSScreen.screens.first { $0.frame.intersects(anchorRect) } ?? NSScreen.main
+        let visibleBounds = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let frame = Self.panelFrame(
+            anchorRect: anchorRect,
+            railPosition: railPosition,
+            cardHeight: measuredCardHeight,
+            screenVisibleBounds: visibleBounds
         )
 
         if animated {
@@ -262,12 +459,16 @@ private struct HoverTaskHUDCard: View {
         }
     }
 
+    private var reduceMotion: Bool {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
     var body: some View {
         ZStack {
             if let item {
                 cardBody(for: item)
                     .id(item.id)
-                    .transition(.opacity.combined(with: .scale(scale: 0.985)))
+                    .transition(.opacity)
                     .background {
                         GeometryReader { geo in
                             Color.clear.preference(key: HUDCardHeightKey.self, value: geo.size.height)
@@ -276,18 +477,18 @@ private struct HoverTaskHUDCard: View {
                     .onHover { inside in
                         onPointerChanged(inside)
                     }
-                    // Silky Apple-style Gaussian blur-in + spring scale + directional glide
+                    // Silky Apple-style Gaussian blur-in + spring scale + directional glide (instant when Reduce Motion is on)
                     .opacity(state.visible ? 1.0 : 0.0)
-                    .blur(radius: state.visible ? 0.0 : 12.0)
-                    .scaleEffect(state.visible ? 1.0 : 0.93, anchor: scaleAnchor)
-                    .offset(slideOffset)
+                    .blur(radius: (state.visible || reduceMotion) ? 0.0 : 8.0)
+                    .scaleEffect((state.visible || reduceMotion) ? 1.0 : 0.95, anchor: scaleAnchor)
+                    .offset(reduceMotion ? .zero : slideOffset)
                     .animation(
-                        state.visible
+                        reduceMotion ? nil : (state.visible
                             ? .spring(response: 0.34, dampingFraction: 0.84)
-                            : .easeIn(duration: 0.16),
+                            : .easeIn(duration: 0.16)),
                         value: state.visible
                     )
-                    .animation(.easeOut(duration: 0.18), value: state.cardID)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: state.cardID)
             }
         }
         .padding(HoverTaskHUD.canvasPadding)
@@ -463,7 +664,7 @@ private struct HoverTaskHUDCard: View {
                             .padding(.leading, 2)
                         ForEach(windows.prefix(3)) { win in
                             Button {
-                                controller.selectAppWindow(item, index: win.index)
+                                controller.selectAppWindow(item, choiceID: win.id)
                                 onDismiss()
                             } label: {
                                 HStack(spacing: 6) {
@@ -554,8 +755,6 @@ private struct HoverTaskHUDCard: View {
                         )
                 }
         }
-        .shadow(color: Color.black.opacity(isDark ? 0.38 : 0.11), radius: 11, x: 0, y: 4)
-        .shadow(color: Color.black.opacity(isDark ? 0.20 : 0.05), radius: 2.5, x: 0, y: 1)
     }
 
     @ViewBuilder

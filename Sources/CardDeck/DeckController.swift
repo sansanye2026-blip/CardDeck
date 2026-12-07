@@ -3,6 +3,36 @@ import ApplicationServices
 import SwiftUI
 import Combine
 
+/// Opt-in zero-overhead switch latency tracer (active ONLY when `CARDDECK_SWITCH_LOG_PATH` is explicitly set).
+enum SwitchPerfTracer {
+    private static let logURL: URL? = {
+        guard let path = ProcessInfo.processInfo.environment["CARDDECK_SWITCH_LOG_PATH"], !path.isEmpty else { return nil }
+        return URL(fileURLWithPath: path)
+    }()
+
+    static func mark(_ stage: String, cardID: UUID, cardName: String? = nil, uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard let url = logURL else { return }
+        var obj: [String: Any] = [
+            "stage": stage,
+            "cardID": cardID.uuidString,
+            "uptime_ms": (uptime * 1000.0 * 1000.0).rounded() / 1000.0
+        ]
+        if let cardName { obj["card"] = cardName }
+        guard let data = try? JSONSerialization.data(withJSONObject: obj),
+              var line = String(data: data, encoding: .utf8) else { return }
+        line.append("\n")
+        if FileManager.default.fileExists(atPath: url.path) {
+            if let fh = try? FileHandle(forWritingTo: url) {
+                defer { try? fh.close() }
+                _ = try? fh.seekToEnd()
+                try? fh.write(contentsOf: Data(line.utf8))
+            }
+        } else {
+            try? Data(line.utf8).write(to: url, options: .atomic)
+        }
+    }
+}
+
 @MainActor
 final class DeckController: ObservableObject {
     let store: ConfigStore
@@ -30,6 +60,10 @@ final class DeckController: ObservableObject {
     private var ratioStart = 0.5
     private var lastConfig: DeckConfig?
     private var closedSessions = Set<UUID>()
+    private var userClosedDesktopIDs = Set<UUID>()
+    private var effectiveRatio: Double?
+    private var peerFollowMove: Task<Void, Never>?
+    private var recentCloseGuardUntil = 0.0
     private var visited = [UUID: Date]()
     private var reminded = Set<UUID>()
     private var subscription: AnyCancellable?
@@ -73,14 +107,23 @@ final class DeckController: ObservableObject {
         select(item)
     }
 
-    func selectAppWindow(_ card: CardItem, index: Int) {
+    func selectAppWindow(_ card: CardItem, choiceID: String) {
         if workspacePage != nil { dismissPage() }
         if hidden { hidden = false; desktop.setWorkspaceHidden(false, cards: store.config.cards) }
+        userClosedDesktopIDs.remove(card.id)
         if left?.id != card.id && right?.id != card.id {
             select(card)
         }
         let rect = (card.id == right?.id) ? (layout.right ?? layout.left) : layout.left
-        desktop.selectWindow(for: card, index: index, rect: rect)
+        if !desktop.selectWindow(for: card, choiceID: choiceID, rect: rect) {
+            message("所选窗口已关闭，已刷新窗口列表。")
+        }
+    }
+
+    var displayedCards: [CardItem] {
+        let base = store.visibleCards
+        guard showRunningOnly else { return base }
+        return base.filter { status($0) != .idle }
     }
 
     func adjustTerminalFont(delta: Double) {
@@ -118,7 +161,7 @@ final class DeckController: ObservableObject {
 
     var layout: StageLayout {
         StageLayout(workspace: workspace, position: store.config.railPosition, narrow: store.config.collapsed,
-                    split: right != nil, ratio: store.config.ratio, railPreferredHeight: preferredRailHeight)
+                    split: right != nil, ratio: effectiveRatio ?? store.config.ratio, railPreferredHeight: preferredRailHeight)
     }
 
     init(store: ConfigStore, testing: Bool = false) {
@@ -127,6 +170,8 @@ final class DeckController: ObservableObject {
         windows.suppressesPresentation = testing
         windows.glassStyle = store.config.glassStyle
         embedded.terminalFontSize = store.config.terminalFontSize
+        embedded.allowProtocolClipboardWrite = store.config.allowTerminalClipboardWrite
+        activity.readExternalTaskDetails = store.config.readExternalTaskDetails
     }
 
     func card(_ id: UUID?) -> CardItem? { store.config.cards.first { $0.id == id } }
@@ -143,9 +188,10 @@ final class DeckController: ObservableObject {
         divider.toolTip = "拖动调整分屏，双击恢复等宽，右键关闭分屏"
         divider.doubleClick = { [weak self] in self?.equalizeSplit() }
         divider.onCloseSplit = { [weak self] in self?.toggleSplit() }
-        divider.begin = { [weak self] in self?.ratioStart = self?.store.config.ratio ?? 0.5 }
+        divider.begin = { [weak self] in self?.ratioStart = self?.effectiveRatio ?? self?.store.config.ratio ?? 0.5 }
         divider.drag = { [weak self] delta in
             guard let self, let rhs = self.layout.right else { return }
+            self.effectiveRatio = nil
             self.store.config.ratio = min(0.7, max(0.3, self.ratioStart + delta.x / max(1, self.layout.left.width + rhs.width)))
             self.place()
         }
@@ -163,6 +209,10 @@ final class DeckController: ObservableObject {
         embedded.onFontSizeChange = { [weak self] size in self?.store.config.terminalFontSize = size }
         desktop.onFollow = { [weak self] id, rect, phase in self?.follow(id, rect: rect, phase: phase) }
         desktop.onFullScreenIntercept = { [weak self] id in self?.absorbFullScreen(id) }
+        desktop.onAppTerminated = { [weak self] ids, _ in self?.handleDesktopTerminated(ids) }
+        desktop.onSwitchStage = { [weak self] id, stage, ts in
+            SwitchPerfTracer.mark(stage.rawValue, cardID: id, cardName: self?.card(id)?.name, uptime: ts)
+        }
         desktop.onExternalActivate = { [weak self] id in
             guard let self, !self.hidden, !self.finishing, self.workspacePage == nil,
                   let item = self.card(id),
@@ -202,7 +252,13 @@ final class DeckController: ObservableObject {
             else if index == 11 { self.toggleVisibility() }
             else if index == 12 { self.switchPrevious() }
             else if index == 13 { self.toggleDetached() }
-            else if self.store.visibleCards.indices.contains(index - 1) { self.select(self.store.visibleCards[index - 1]) }
+            else {
+                let cards = self.displayedCards
+                if cards.indices.contains(index - 1) {
+                    SwitchPerfTracer.mark("input_hotkey", cardID: cards[index - 1].id, cardName: cards[index - 1].name)
+                    self.select(cards[index - 1])
+                }
+            }
         }
         screens = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.fitToScreen() }
@@ -210,13 +266,14 @@ final class DeckController: ObservableObject {
         spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, !self.hidden, !self.finishing else { return }
+                self.hoverHUD.hideImmediately()
                 self.windows.bringRailToFront()
                 self.desktop.handleSpaceChange()
                 self.scheduleRender()
             }
         }
         subscription = store.$config.sink { [weak self] _ in
-            Task { @MainActor in self?.refreshConfig() }
+            Task { @MainActor in self?.refreshConfig(allowLaunch: false) }
         }
         let t = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
@@ -230,7 +287,7 @@ final class DeckController: ObservableObject {
             clean.rightID = nil
             store.config = clean
         }
-        refreshConfig()
+        refreshConfig(allowLaunch: store.config.restoreLastSessionOnLaunch)
     }
 
     private func presetFrame(for value: StagePreset, in visible: CGRect) -> CGRect {
@@ -245,7 +302,7 @@ final class DeckController: ObservableObject {
         }
     }
 
-    private func refreshConfig(focus: UUID? = nil, force: Bool = false, preserveFocus: Bool = false) {
+    private func refreshConfig(focus: UUID? = nil, force: Bool = false, preserveFocus: Bool = false, allowLaunch: Bool = false) {
         guard !finishing else { return }
         var config = store.config
         let old = lastConfig
@@ -263,6 +320,12 @@ final class DeckController: ObservableObject {
         }
         if old?.terminalFontSize != config.terminalFontSize {
             embedded.terminalFontSize = config.terminalFontSize
+        }
+        if old == nil || old?.allowTerminalClipboardWrite != config.allowTerminalClipboardWrite {
+            embedded.allowProtocolClipboardWrite = config.allowTerminalClipboardWrite
+        }
+        if old == nil || old?.readExternalTaskDetails != config.readExternalTaskDetails {
+            activity.readExternalTaskDetails = config.readExternalTaskDetails
         }
         if !testing && (old == nil || old?.showInDock != config.showInDock) {
             DockManager.applyActivationPolicy(showInDock: config.showInDock)
@@ -288,6 +351,18 @@ final class DeckController: ObservableObject {
             }
         } else if old?.preset != config.preset {
             preset(config.preset)
+        } else if let old, old.collapsed != config.collapsed, config.railPosition != .top, let screen = preferredScreen() {
+            // Preserve the active stage content width when toggling between compact (68pt) and expanded (224pt) rail,
+            // whenever the display has room.
+            let oldRailW: CGFloat = old.collapsed ? 68 : 224
+            let newRailW: CGFloat = config.collapsed ? 68 : 224
+            let deltaW = newRailW - oldRailW
+            var adjusted = workspace
+            adjusted.size.width += deltaW
+            if config.railPosition == .left {
+                adjusted.origin.x -= deltaW
+            }
+            workspace = StageLayout.fit(adjusted, in: screen.visibleFrame.insetBy(dx: 8, dy: 8))
         }
 
         let cardsChanged = old?.cards != config.cards
@@ -309,6 +384,9 @@ final class DeckController: ObservableObject {
             }
         }
         let selectionChanged = old?.leftID != config.leftID || old?.rightID != config.rightID
+        if selectionChanged {
+            effectiveRatio = nil
+        }
         let layoutChanged = old?.rightID != config.rightID || old?.ratio != config.ratio ||
             old?.collapsed != config.collapsed || old?.railPosition != config.railPosition ||
             old?.railHeightMode != config.railHeightMode || old?.selectedGroup != config.selectedGroup ||
@@ -346,7 +424,8 @@ final class DeckController: ObservableObject {
             for item in shown {
                 let rect = item.id == left?.id ? layout.left : layout.right!
                 if item.kind == .desktopApp, trusted, desktop.status(item) != .poppedOut {
-                    desktop.present(item, rect: rect, focus: chosen == item.id)
+                    let canColdLaunch = allowLaunch && !userClosedDesktopIDs.contains(item.id)
+                    desktop.present(item, rect: rect, focus: chosen == item.id, allowLaunch: canColdLaunch)
                 }
                 if visited[item.id] == nil || chosen == item.id { visited[item.id] = Date() }
             }
@@ -358,6 +437,7 @@ final class DeckController: ObservableObject {
     }
 
     func select(_ item: CardItem, split: Bool = false) {
+        SwitchPerfTracer.mark("select_enter", cardID: item.id, cardName: item.name)
         hoverHUD.hideImmediately()
         activity.noteInteraction(item.id)
         switchingUntil = ProcessInfo.processInfo.systemUptime + 0.45
@@ -371,6 +451,7 @@ final class DeckController: ObservableObject {
         independentID = nil
         let oldLeft = left?.id, oldRight = right?.id
         closedSessions.remove(item.id)
+        userClosedDesktopIDs.remove(item.id)
         var next = store.config
         if split, let lhs = left, lhs.id != item.id {
             if lhs.kind == .desktopApp, item.kind == .desktopApp, lhs.appURL?.standardizedFileURL == item.appURL?.standardizedFileURL {
@@ -400,7 +481,7 @@ final class DeckController: ObservableObject {
         visited[item.id] = Date()
         reminded.remove(item.id)
         let forceRedock = (item.id == oldLeft || item.id == oldRight)
-        refreshConfig(focus: item.id, force: forceRedock)
+        refreshConfig(focus: item.id, force: forceRedock, allowLaunch: true)
     }
 
     func equalizeSplit() {
@@ -409,6 +490,7 @@ final class DeckController: ObservableObject {
         let chrome = workspace.width - layout.stage.width
         workspace.size.width = min(screen.visibleFrame.width, max(workspace.width, required + chrome))
         workspace = StageLayout.fit(workspace, in: screen.visibleFrame)
+        effectiveRatio = nil
         store.config.ratio = 0.5
         place(final: true)
         if layout.stage.width + 1 < required { message("屏幕宽度不足，两侧会按应用支持的最小尺寸排列") }
@@ -416,8 +498,9 @@ final class DeckController: ObservableObject {
 
     func toggleSplit() {
         if right != nil {
+            effectiveRatio = nil
             store.config.rightID = nil
-            refreshConfig(focus: left?.id)
+            refreshConfig(focus: left?.id, allowLaunch: false)
         } else if left != nil { showSwitcher(split: true) }
         else { message("先选一张左侧卡片，再添加右侧分屏") }
     }
@@ -425,7 +508,7 @@ final class DeckController: ObservableObject {
     func redock() {
         if workspacePage != nil { closeUtility(); return }
         guard let first = left else { return }
-        refreshConfig(focus: first.id, force: true)
+        refreshConfig(focus: first.id, force: true, allowLaunch: false)
     }
 
     var backgroundRunningDesktopCount: Int {
@@ -568,13 +651,72 @@ final class DeckController: ObservableObject {
         refreshConfig(force: true, preserveFocus: true)
     }
 
+    func removeCard(_ item: CardItem, clearWebData: Bool) {
+        if item.kind != .desktopApp {
+            embedded.close(item.id)
+        }
+        if item.kind == .webApp && clearWebData {
+            embedded.clearWebsiteData(for: item.id)
+        }
+        store.remove(item.id)
+    }
+
     func quitCard(_ item: CardItem) {
-        if item.kind == .desktopApp { desktop.quit(item) }
-        else {
+        if item.kind == .desktopApp {
+            desktop.quit(item)
+            userClosedDesktopIDs.insert(item.id)
+            if independentID == item.id { independentID = nil }
+            var next = store.config
+            var selectionCleared = false
+            if next.rightID == item.id {
+                next.rightID = nil
+                selectionCleared = true
+            }
+            if next.leftID == item.id {
+                next.leftID = next.rightID
+                next.rightID = nil
+                selectionCleared = true
+            }
+            if selectionCleared {
+                recentCloseGuardUntil = ProcessInfo.processInfo.systemUptime + 1.5
+                lastFocusedID = next.leftID
+                store.config = next
+                refreshConfig(focus: next.leftID, force: true, preserveFocus: next.leftID == nil, allowLaunch: false)
+                return
+            }
+        } else {
             closedSessions.insert(item.id)
             embedded.close(item.id)
         }
         render()
+    }
+
+    private func handleDesktopTerminated(_ ids: [UUID]) {
+        guard !finishing, !ids.isEmpty else { return }
+        let idSet = Set(ids)
+        for id in idSet {
+            userClosedDesktopIDs.insert(id)
+            if independentID == id { independentID = nil }
+        }
+        var next = store.config
+        var changed = false
+        if let r = next.rightID, idSet.contains(r) {
+            next.rightID = nil
+            changed = true
+        }
+        if let l = next.leftID, idSet.contains(l) {
+            next.leftID = next.rightID
+            next.rightID = nil
+            changed = true
+        }
+        if changed {
+            recentCloseGuardUntil = ProcessInfo.processInfo.systemUptime + 1.5
+            lastFocusedID = next.leftID
+            store.config = next
+            refreshConfig(focus: next.leftID, force: false, preserveFocus: next.leftID == nil, allowLaunch: false)
+        } else {
+            scheduleRender()
+        }
     }
 
     @discardableResult
@@ -604,9 +746,33 @@ final class DeckController: ObservableObject {
         return count
     }
 
+    /// Lightweight lifecycle exit diagnostic (timestamp, PID, reason only — never stores chat titles or user content).
+    private func recordLifecycleEvent(_ reason: String) {
+        guard !testing else { return }
+        let parent = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("CardDeck", isDirectory: true)
+        let logURL = parent.appendingPathComponent("lifecycle.log")
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let line = "[\(stamp)] pid=\(ProcessInfo.processInfo.processIdentifier) event=\(reason)\n"
+        do {
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            var existing = (try? String(contentsOf: logURL, encoding: .utf8)) ?? ""
+            var lines = existing.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+            lines.append(line.trimmingCharacters(in: .newlines))
+            if lines.count > 40 { lines = Array(lines.suffix(40)) }
+            existing = lines.joined(separator: "\n") + "\n"
+            try existing.write(to: logURL, atomically: true, encoding: .utf8)
+        } catch {}
+    }
+
     /// Closes all non-whitelisted managed apps & embedded sessions when quitting from the sidebar,
     /// always keeping whitelisted apps (such as Clash) alive.
-    func requestQuit() {
+    func requestQuit(fromShortcut: Bool = false) {
+        // Protect against accidental Cmd+Q sent right as focus is handing off to a hosted desktop app.
+        if fromShortcut && !testing && ProcessInfo.processInfo.systemUptime < switchingUntil {
+            recordLifecycleEvent("ignored_cmd_q_during_switch")
+            return
+        }
         let allRunningDesktop = desktop.runningManagedApps(for: store.config.cards)
         let protectedDesktop = allRunningDesktop.filter { store.config.isQuitProtected($0.card) }
         let runningDesktop = allRunningDesktop.filter { !store.config.isQuitProtected($0.card) }
@@ -620,6 +786,7 @@ final class DeckController: ObservableObject {
 
         let total = runningDesktop.count + runningTerminals.count + runningWebs.count
         guard total > 0 else {
+            recordLifecycleEvent(fromShortcut ? "quit_no_running_shortcut" : "quit_no_running_button")
             NSApp.terminate(nil)
             return
         }
@@ -653,6 +820,7 @@ final class DeckController: ObservableObject {
         let response = alert.runModal()
         switch response {
         case .alertFirstButtonReturn:
+            recordLifecycleEvent("quit_close_all_confirmed")
             let apps = desktop.quitAllManaged(cards: runningDesktop.map(\.card))
             embedded.shutdown()
             Task { @MainActor in
@@ -667,6 +835,7 @@ final class DeckController: ObservableObject {
                 NSApp.terminate(nil)
             }
         case .alertSecondButtonReturn:
+            recordLifecycleEvent("quit_carddeck_only_confirmed")
             NSApp.terminate(nil)
         default:
             break
@@ -677,7 +846,10 @@ final class DeckController: ObservableObject {
         if hidden {
             hidden = false
             desktop.setWorkspaceHidden(false, cards: store.config.cards)
-            refreshConfig(focus: left?.id, force: true)
+            refreshConfig(focus: left?.id, force: true, allowLaunch: false)
+            if left == nil && !testing {
+                windows.bringRailToFront()
+            }
         } else {
             hoverHUD.hideImmediately()
             chooser?.dismiss()
@@ -691,7 +863,13 @@ final class DeckController: ObservableObject {
     func show() {
         if hidden { toggleVisibility() }
         else if workspacePage != nil { windows.utility.makeKeyAndOrderFront(nil) }
-        else { redock(); windows.bar.orderFrontRegardless() }
+        else {
+            if left != nil { redock() }
+            if !testing {
+                if left == nil { NSApp.activate(ignoringOtherApps: true) }
+                windows.bringRailToFront()
+            }
+        }
     }
 
     func showSwitcher(split: Bool = false, afterSelect: (() -> Void)? = nil) {
@@ -703,7 +881,7 @@ final class DeckController: ObservableObject {
         let rest = store.config.cards.filter { !known.contains($0.id) && $0.id != current }
         let ordered = (recents + rest + [card(current)].compactMap { $0 }).filter { !split || $0.id != left?.id }
         let states = Dictionary(uniqueKeysWithValues: ordered.map { ($0.id, status($0)) })
-        let digits = Dictionary(uniqueKeysWithValues: store.visibleCards.prefix(9).enumerated().map { ($0.element.id, $0.offset + 1) })
+        let digits = Dictionary(uniqueKeysWithValues: displayedCards.prefix(9).enumerated().map { ($0.element.id, $0.offset + 1) })
         chooser?.show(cards: ordered, split: split, screen: preferredScreen(), states: states,
                       visible: Set(shown.map(\.id)), digits: digits, style: store.config.glassStyle) { [weak self] item, alternative in
             afterSelect?()
@@ -742,7 +920,7 @@ final class DeckController: ObservableObject {
         guard workspacePage != nil else { return }
         dismissPage()
         let desired = shown.contains(where: { $0.id == lastFocusedID }) ? lastFocusedID : left?.id
-        refreshConfig(focus: desired, force: true)
+        refreshConfig(focus: desired, force: true, allowLaunch: false)
         if !testing && store.config.adaptRailThemeToActiveApp {
             sampleActiveAppTheme(force: true)
         }
@@ -778,7 +956,7 @@ final class DeckController: ObservableObject {
         let nowTrusted = AXIsProcessTrusted()
         if trusted != nowTrusted {
             trusted = nowTrusted
-            refreshConfig(focus: left?.id, force: true)
+            refreshConfig(focus: left?.id, force: true, allowLaunch: false)
         }
         if let screen = preferredScreen(), !testing, store.config.adaptRailThemeToActiveApp,
            !hidden, workspacePage == nil, screen.visibleFrame.width > 0 {
@@ -938,19 +1116,38 @@ final class DeckController: ObservableObject {
 
     private func follow(_ id: UUID, rect: CGRect, phase: DesktopEngine.FollowPhase) {
         guard store.config.followExternal, !hidden, workspacePage == nil, shown.contains(where: { $0.id == id }) else { return }
+        let activeRatio = effectiveRatio ?? store.config.ratio
         let resting = StageLayout(workspace: workspace, position: store.config.railPosition, narrow: store.config.collapsed,
-                                  split: right != nil, ratio: store.config.ratio, railPreferredHeight: preferredRailHeight)
-        let target = resting.following(rect, rightHand: id == right?.id, ratio: store.config.ratio)
+                                  split: right != nil, ratio: activeRatio, railPreferredHeight: preferredRailHeight)
+        let target = resting.following(rect, rightHand: id == right?.id, ratio: activeRatio)
+        let peerCard: CardItem? = (id == left?.id) ? right : left
         let screen: NSScreen?
         switch phase {
         case .dragging:
             // Pure GPU origin glide for the rail — never write AX back into the window the user is dragging!
+            // Meanwhile, smoothly throttle-sync the non-dragged split peer so both native windows stay welded together.
             workspace = target
             windows.place(layout)
+            if let peer = peerCard, peer.kind == .desktopApp, trusted, peerFollowMove == nil {
+                peerFollowMove = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 25_000_000)
+                    guard !Task.isCancelled, let self else { return }
+                    self.peerFollowMove = nil
+                    let currentPeer: CardItem? = (id == self.left?.id) ? self.right : self.left
+                    let currentPeerRect: CGRect? = (id == self.left?.id) ? self.layout.right : self.layout.left
+                    if let currentPeer, currentPeer.kind == .desktopApp, let currentPeerRect {
+                        self.desktop.move(currentPeer, rect: currentPeerRect)
+                    }
+                }
+            }
             return
         case .released(let point):
+            peerFollowMove?.cancel()
+            peerFollowMove = nil
             screen = NSScreen.screens.first { $0.frame.contains(point) } ?? preferredScreen(for: target)
         case .moved:
+            peerFollowMove?.cancel()
+            peerFollowMove = nil
             screen = preferredScreen(for: target)
         }
         let fitted = screen.map { StageLayout.fit(target, in: $0.visibleFrame) } ?? target
@@ -959,7 +1156,12 @@ final class DeckController: ObservableObject {
             windows.place(layout)
             windows.showTools(split: right != nil, editing: false, showCornerHandle: showsEmbeddedSurface)
         }
-        // Only gently realign the external app if dropping it flush against the screen edge would push the rail off-screen.
+        // Always realign the non-dragged split peer (works for both same-screen and cross-display drops).
+        if let peer = peerCard, peer.kind == .desktopApp, trusted,
+           let peerRect = (id == left?.id) ? layout.right : layout.left {
+            desktop.realign(peer, rect: peerRect)
+        }
+        // Only gently realign the dragged external app if dropping it flush against the screen edge would push the rail off-screen.
         let final = id == left?.id ? layout.left : (layout.right ?? layout.left)
         let clampedOffEdge = abs(target.minX - fitted.minX) > 2 || abs(target.minY - fitted.minY) > 2 ||
             abs(target.width - fitted.width) > 2 || abs(target.height - fitted.height) > 2
@@ -1052,12 +1254,13 @@ final class DeckController: ObservableObject {
             return item.appPath != nil && front?.bundleURL?.path == item.appPath
         }
         let ownFront = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier
-        let ownsEntireStage = workspacePage != nil || (!shown.isEmpty && (!trusted || !shown.contains {
-            $0.kind == .desktopApp && desktop.status($0) != .poppedOut
-        }))
-        let switching = ProcessInfo.processInfo.systemUptime < switchingUntil
-        let railPinned = store.config.pinned || managedFront || ownFront || switching
-        let contentPinned = store.config.pinned && ownsEntireStage && (ownFront || workspacePage == nil)
+        let now = ProcessInfo.processInfo.systemUptime
+        let switching = now < switchingUntil
+        let recentClose = now < recentCloseGuardUntil
+        // Keep rail accessible during switches and right after closing a card; `pinned` strictly pins the rail only,
+        // never floating embedded web/terminal content windows over unrelated apps.
+        let railPinned = store.config.pinned || managedFront || ownFront || switching || recentClose
+        let contentPinned = false
         let wasRailNormal = windows.bar.level == .normal
         windows.levels(railPinned: railPinned, contentPinned: contentPinned)
         if railPinned && wasRailNormal {
@@ -1090,14 +1293,16 @@ final class DeckController: ObservableObject {
             minimums[item.id] = limit
         }
         guard constrained, let screen = preferredScreen(), let left else { return }
+        let baseRatio = effectiveRatio ?? store.config.ratio
         let resting = StageLayout(workspace: workspace, position: store.config.railPosition, narrow: store.config.collapsed,
-                                  split: right != nil, ratio: store.config.ratio)
+                                  split: right != nil, ratio: baseRatio)
         let pair = resting.accommodating(leftMinimum: minimums[left.id] ?? .zero,
-            rightMinimum: right.flatMap { minimums[$0.id] } ?? .zero, ratio: store.config.ratio, screen: screen.visibleFrame)
-        let changeRatio = abs(pair.1 - store.config.ratio) > 0.0001
+            rightMinimum: right.flatMap { minimums[$0.id] } ?? .zero, ratio: baseRatio, screen: screen.visibleFrame)
+        let changeRatio = abs(pair.1 - baseRatio) > 0.0001
         guard pair.0 != workspace || changeRatio else { return }
         workspace = pair.0
-        if changeRatio { store.config.ratio = pair.1 }
+        // Store coerced ratio transiently so switching away restores the user's configured split ratio.
+        if changeRatio { effectiveRatio = pair.1 }
         place(final: true)
     }
 
@@ -1143,7 +1348,7 @@ final class DeckController: ObservableObject {
         clock?.invalidate()
         appearanceObservation?.invalidate()
         appearanceObservation = nil
-        noticeTask?.cancel(); pendingMove?.cancel()
+        noticeTask?.cancel(); pendingMove?.cancel(); peerFollowMove?.cancel()
         subscription?.cancel()
         if let screens { NotificationCenter.default.removeObserver(screens) }
         if let spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver) }

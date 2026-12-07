@@ -180,9 +180,7 @@ struct DeckSidebar: View {
     }
 
     private var displayedCards: [CardItem] {
-        let base = store.visibleCards
-        guard controller.showRunningOnly else { return base }
-        return base.filter { controller.status($0) != .idle }
+        controller.displayedCards
     }
 
     var body: some View {
@@ -910,8 +908,9 @@ private struct LiquidGlassCardTrack: View {
         ForEach(Array(renderedCards.enumerated()), id: \.element.id) { index, item in
             let isDragged = (draggingID == item.id)
             let isSiblingReordering = (draggingID != nil && !isDragged)
+            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             let jiggleDegrees: Double = {
-                guard isSiblingReordering else { return 0 }
+                guard isSiblingReordering && !reduceMotion else { return 0 }
                 let amplitude = compact ? 2.2 : 0.65
                 let sign: Double = (index % 2 == 0) ? 1.0 : -1.0
                 return jiggleActive ? (amplitude * sign) : (-amplitude * sign)
@@ -1028,12 +1027,11 @@ private struct CardRow: View {
                     }
                     let barFrame = controller.windows.bar.frame
                     let rowH: CGFloat = compact ? (tight ? 42 : 46) : 42
-                    let anchorY = min(max(barFrame.minY + 12, NSEvent.mouseLocation.y - rowH / 2), barFrame.maxY - rowH - 12)
-                    let anchorScreen = CGRect(
-                        x: barFrame.minX,
-                        y: anchorY,
-                        width: barFrame.width,
-                        height: rowH
+                    let anchorScreen = HoverTaskHUD.anchorScreenRect(
+                        barFrame: barFrame,
+                        railPosition: store.config.railPosition,
+                        pointer: NSEvent.mouseLocation,
+                        itemExtent: rowH
                     )
                     controller.hoverCardEntered(item.id, anchorScreenRect: anchorScreen)
                 } else {
@@ -1171,7 +1169,7 @@ private struct CardRow: View {
                 Menu("选择托管窗口（\(winChoices.count)）") {
                     ForEach(winChoices) { choice in
                         Button {
-                            controller.selectAppWindow(item, index: choice.index)
+                            controller.selectAppWindow(item, choiceID: choice.id)
                         } label: {
                             if choice.isSelected { Label(choice.title, systemImage: "checkmark") }
                             else { Text(choice.title) }
@@ -1197,10 +1195,25 @@ private struct CardRow: View {
     private func remove() {
         let alert = NSAlert()
         alert.messageText = "移除「" + item.name + "」？"
-        alert.informativeText = item.kind == .desktopApp ? "本机安装的软件会保留。" : "当前卡片会话将关闭。"
-        alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: "移除")
-        if alert.runModal() == .alertSecondButtonReturn { controller.store.remove(item.id) }
+        if item.kind == .webApp {
+            alert.informativeText = "可选择同时清除此网页卡片独立的登录态与缓存数据，或仅移除卡片。"
+            alert.addButton(withTitle: "移除并清除网站数据")
+            alert.addButton(withTitle: "仅移除卡片")
+            alert.addButton(withTitle: "取消")
+            let response = alert.runModal()
+            if response == .alertFirstButtonReturn {
+                controller.removeCard(item, clearWebData: true)
+            } else if response == .alertSecondButtonReturn {
+                controller.removeCard(item, clearWebData: false)
+            }
+        } else {
+            alert.informativeText = item.kind == .desktopApp ? "本机安装的软件会保留。" : "当前卡片会话将关闭。"
+            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: "移除")
+            if alert.runModal() == .alertSecondButtonReturn {
+                controller.removeCard(item, clearWebData: false)
+            }
+        }
     }
 }
 

@@ -18,6 +18,15 @@ final class EmbeddedSessions {
             }
         }
     }
+    /// Controls whether terminal programs may write to the system clipboard via OSC 52 (default false).
+    /// Protocol clipboard READ (`OSC 52 ; c ; ?`) is ALWAYS blocked regardless of this setting.
+    var allowProtocolClipboardWrite: Bool = false {
+        didSet {
+            for session in sessions.values {
+                (session as? TerminalSession)?.applyProtocolClipboardWrite(allowProtocolClipboardWrite)
+            }
+        }
+    }
 
     init(terminalEnvironment: [String: String]? = nil, webActions: WebCardActions = .system) {
         self.terminalEnvironment = terminalEnvironment
@@ -29,7 +38,12 @@ final class EmbeddedSessions {
         let session: EmbeddedSession
         switch card.kind {
         case .terminal:
-            let term = TerminalSession(card: card, environment: terminalEnvironment, fontSize: terminalFontSize)
+            let term = TerminalSession(
+                card: card,
+                environment: terminalEnvironment,
+                fontSize: terminalFontSize,
+                allowProtocolClipboardWrite: allowProtocolClipboardWrite
+            )
             term.onFontStep = { [weak self] delta in
                 guard let self else { return }
                 let updated = delta == 0 ? 13.5 : min(24, max(10, self.terminalFontSize + delta))
@@ -59,6 +73,14 @@ final class EmbeddedSessions {
 
     func hasActiveForegroundProcess(_ id: UUID) -> Bool {
         (sessions[id] as? TerminalSession)?.hasForegroundChildProcess ?? false
+    }
+
+    func terminalPID(_ id: UUID) -> pid_t? {
+        (sessions[id] as? TerminalSession)?.currentShellPID
+    }
+
+    func restartSession(_ id: UUID) {
+        (sessions[id] as? TerminalSession)?.restartProcessNow()
     }
 
     func latestLines(_ id: UUID) -> [String] {
@@ -95,6 +117,18 @@ final class EmbeddedSessions {
         onChange?()
     }
 
+    /// Explicitly removes the isolated persistent `WKWebsiteDataStore` for a permanently deleted web card.
+    func clearWebsiteData(for id: UUID, completion: (@Sendable (Error?) -> Void)? = nil) {
+        WKWebsiteDataStore.remove(forIdentifier: id) { error in
+            completion?(error)
+        }
+    }
+
+    /// Exposes ANSI stripping for deterministic unit tests.
+    nonisolated static func stripANSI(_ input: String) -> String {
+        TerminalSession.stripANSI(input)
+    }
+
     func shutdown() {
         onChange = nil
         for id in Array(sessions.keys) { close(id) }
@@ -121,8 +155,95 @@ private class EmbeddedSession: NSView {
     func stop() {}
 }
 
-private final class ActivityTerminalView: LocalProcessTerminalView {
+/// Intercepts SwiftTerm's `TerminalViewDelegate` so background or foreground terminal programs
+/// CANNOT silently read the system clipboard via OSC 52 (`ESC ] 52 ; c ; ? BEL`) and cannot write
+/// to the system clipboard via OSC 52 unless the user explicitly enables it in Settings.
+/// User-initiated Cmd+C / Cmd+V uses `TerminalView.copy(_:)` / `paste(_:)` directly and stays unaffected.
+final class ClipboardGuardedTerminalDelegate: TerminalViewDelegate {
+    weak var owner: ActivityTerminalView?
+    var allowProtocolWrite = false
+    var blockedReadCount = 0
+    var blockedWriteCount = 0
+
+    init(owner: ActivityTerminalView) {
+        self.owner = owner
+    }
+
+    func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
+        owner?.sizeChanged(source: source, newCols: newCols, newRows: newRows)
+    }
+
+    func setTerminalTitle(source: TerminalView, title: String) {
+        owner?.setTerminalTitle(source: source, title: title)
+    }
+
+    func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {
+        owner?.hostCurrentDirectoryUpdate(source: source, directory: directory)
+    }
+
+    func send(source: TerminalView, data: ArraySlice<UInt8>) {
+        owner?.send(source: source, data: data)
+    }
+
+    func scrolled(source: TerminalView, position: Double) {
+        owner?.scrolled(source: source, position: position)
+    }
+
+    func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
+        owner?.requestOpenLink(source: source, link: link, params: params)
+    }
+
+    func bell(source: TerminalView) {
+        owner?.bell(source: source)
+    }
+
+    func clipboardCopy(source: TerminalView, content: Data) {
+        guard allowProtocolWrite else {
+            blockedWriteCount += 1
+            return
+        }
+        owner?.clipboardCopy(source: source, content: content)
+    }
+
+    func clipboardRead(source: TerminalView) -> Data? {
+        blockedReadCount += 1
+        return nil
+    }
+
+    func iTermContent(source: TerminalView, content: ArraySlice<UInt8>) {
+        owner?.iTermContent(source: source, content: content)
+    }
+
+    func rangeChanged(source: TerminalView, startY: Int, endY: Int) {
+        owner?.rangeChanged(source: source, startY: startY, endY: endY)
+    }
+}
+
+final class ActivityTerminalView: LocalProcessTerminalView {
     var onOutput: ((String) -> Void)?
+    private(set) var clipboardGuard: ClipboardGuardedTerminalDelegate!
+
+    var allowProtocolClipboardWrite: Bool {
+        get { clipboardGuard.allowProtocolWrite }
+        set { clipboardGuard.allowProtocolWrite = newValue }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        installClipboardGuard()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        installClipboardGuard()
+    }
+
+    private func installClipboardGuard() {
+        let proxy = ClipboardGuardedTerminalDelegate(owner: self)
+        clipboardGuard = proxy
+        terminalDelegate = proxy
+    }
+
     override func dataReceived(slice: ArraySlice<UInt8>) {
         super.dataReceived(slice: slice)
         if !slice.isEmpty {
@@ -141,6 +262,7 @@ private final class TerminalSession: EmbeddedSession, @preconcurrency LocalProce
     private var launchGraceUntil: TimeInterval = 0
     private var outputBurstCount = 0
     private var lastBurstWindow: TimeInterval = 0
+    private var isRestarting = false
     private(set) var latestLines: [String] = []
     private let header = NSStackView()
     private let dirLabel = NSTextField(labelWithString: "")
@@ -151,10 +273,11 @@ private final class TerminalSession: EmbeddedSession, @preconcurrency LocalProce
     var onFontStep: ((Double) -> Void)?
     override var inputView: NSView { terminal }
 
-    init(card: CardItem, environment: [String: String]?, fontSize: Double) {
+    init(card: CardItem, environment: [String: String]?, fontSize: Double, allowProtocolClipboardWrite: Bool = false) {
         self.card = card
         launchEnvironment = environment
         super.init(frame: .zero)
+        terminal.allowProtocolClipboardWrite = allowProtocolClipboardWrite
 
         header.orientation = .horizontal
         header.alignment = .centerY
@@ -228,6 +351,10 @@ private final class TerminalSession: EmbeddedSession, @preconcurrency LocalProce
     func applyFontSize(_ size: Double) {
         let clamped = CGFloat(min(24, max(10, size)))
         terminal.font = NSFont.monospacedSystemFont(ofSize: clamped, weight: .regular)
+    }
+
+    func applyProtocolClipboardWrite(_ allowed: Bool) {
+        terminal.allowProtocolClipboardWrite = allowed
     }
 
     @objc private func revealDirectory() {
@@ -350,9 +477,9 @@ private final class TerminalSession: EmbeddedSession, @preconcurrency LocalProce
         }
     }
 
-    private static func stripANSI(_ input: String) -> String {
-        input.replacingOccurrences(of: "\\u{001B}\\[[0-9;?]*[ -/]*[@-~]", with: "", options: .regularExpression)
-            .replacingOccurrences(of: "\\u{001B}\\][^\\u{0007}\\u{001B}]*(?:\\u{0007}|\\u{001B}\\\\)", with: "", options: .regularExpression)
+    nonisolated static func stripANSI(_ input: String) -> String {
+        input.replacingOccurrences(of: "\u{001B}\\[[0-9;?]*[ -/]*[@-~]", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "\u{001B}\\][^\u{0007}\u{001B}]*(?:\u{0007}|\u{001B}\\\\)", with: "", options: .regularExpression)
             .replacingOccurrences(of: "\r", with: "\n")
     }
 
@@ -365,7 +492,19 @@ private final class TerminalSession: EmbeddedSession, @preconcurrency LocalProce
         status = failed ? .failed : .idle
     }
 
+    var currentShellPID: pid_t? {
+        guard terminal.process.running, terminal.process.shellPid > 1 else { return nil }
+        return terminal.process.shellPid
+    }
+
+    func restartProcessNow() {
+        restartProcess()
+    }
+
     @objc private func restartProcess() {
+        isRestarting = true
+        terminateRunningProcess(preserveCallbacks: true)
+        isRestarting = false
         start()
         window?.makeFirstResponder(terminal)
     }
@@ -374,6 +513,7 @@ private final class TerminalSession: EmbeddedSession, @preconcurrency LocalProce
     func setTerminalTitle(source: LocalProcessTerminalView, title: String) {}
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
     func processTerminated(source: TerminalView, exitCode: Int32?) {
+        guard !isRestarting else { return }
         // SwiftTerm 1.21 passes waitpid's wait status on macOS.
         guard let waitStatus = exitCode else { ended("终端连接已结束", failed: true); return }
         let signal = waitStatus & 0x7f
@@ -391,12 +531,14 @@ private final class TerminalSession: EmbeddedSession, @preconcurrency LocalProce
         return fg > 1 && fg != pid
     }
 
-    override func stop() {
+    private func terminateRunningProcess(preserveCallbacks: Bool) {
         idleCooldown?.cancel()
         idleCooldown = nil
         isBusy = false
-        terminal.onOutput = nil
-        terminal.processDelegate = nil
+        if !preserveCallbacks {
+            terminal.onOutput = nil
+            terminal.processDelegate = nil
+        }
         guard terminal.process.running else { return }
         let pid = terminal.process.shellPid
         let fd = terminal.process.childfd
@@ -414,6 +556,10 @@ private final class TerminalSession: EmbeddedSession, @preconcurrency LocalProce
                 while waitpid(pid, &result, 0) < 0 && errno == EINTR {}
             }
         }
+    }
+
+    override func stop() {
+        terminateRunningProcess(preserveCallbacks: false)
     }
 }
 
