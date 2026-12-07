@@ -1,0 +1,24 @@
+# Build artifacts & SwiftPM caches (never commit signed local binaries)
+.build/
+build/
+.swiftpm/
+*.dmg
+*.zip
+*.pkg
+
+# Local review / QA screenshots & internal drafts (privacy protection)
+验收/
+PRD.md
+*.local.*
+
+# User runtime configuration & Dock backups (privacy protection)
+config.json
+config-recovery-*.json
+dock-backup.plist
+
+# macOS & IDE metadata
+.DS_Store
+*.xcuserdata/
+*.xcuserstate
+.vscode/
+.idea/

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>CardDeck</string>
+    <key>CFBundleDisplayName</key><string>AI 卡包</string>
+    <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+    <key>CFBundleIdentifier</key><string>com.sansanye.carddeck</string>
+    <key>CFBundleShortVersionString</key><string>2.11.0</string>
+    <key>CFBundleVersion</key><string>31</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleExecutable</key><string>CardDeck</string>
+    <key>CFBundleIconFile</key><string>CardDeck</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsArbitraryLoadsInWebContent</key><true/>
+    </dict>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>NSAccessibilityUsageDescription</key><string>AI 卡包使用辅助功能将你选中的桌面应用窗口贴合到工作区。</string>
+</dict>
+</plist>
