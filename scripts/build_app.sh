@@ -32,6 +32,7 @@ else
 fi
 cp Resources/Info.plist "$app/Contents/Info.plist"
 cp Resources/CardDeck.icns Resources/SwiftTerm-LICENSE.txt "$app/Contents/Resources/"
+cp LICENSE "$app/Contents/Resources/LICENSE.txt"
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 sign_identity="${CARDDECK_SIGN_IDENTITY:-}"
 if [[ -z "$sign_identity" ]]; then

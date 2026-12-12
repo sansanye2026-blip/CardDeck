@@ -3,6 +3,8 @@ import AppKit
 @main
 @MainActor
 enum CardDeckApp {
+    static let displayName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "AI 卡包"
+
     static func main() {
         let application = NSApplication.shared
         let delegate = DeckAppDelegate()
@@ -24,9 +26,9 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.deck = deck
         NSApp.mainMenu = makeMainMenu()
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(systemSymbolName: "square.stack.3d.up.fill", accessibilityDescription: "AI 卡包")
+        item.button?.image = NSImage(systemSymbolName: "square.stack.3d.up.fill", accessibilityDescription: CardDeckApp.displayName)
         item.button?.image?.isTemplate = true
-        item.button?.toolTip = "AI 卡包"
+        item.button?.toolTip = CardDeckApp.displayName
         tray.delegate = self
         item.menu = tray
         item.isVisible = store.config.showInMenuBar
@@ -87,7 +89,9 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             entry.submenu = child
             return child
         }
-        let app = submenu("AI 卡包")
+        let app = submenu(CardDeckApp.displayName)
+        add("关于" + CardDeckApp.displayName, action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), to: app, target: NSApp)
+        app.addItem(.separator())
         add("偏好设置…", action: #selector(settings), to: app, key: ",")
         app.addItem(.separator())
         add("隐藏卡包工作台", action: #selector(toggleDeck), to: app, key: "h")

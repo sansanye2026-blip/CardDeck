@@ -485,6 +485,10 @@ struct DeckSettings: View {
                     .help("返回工作台")
                     Text("偏好设置").font(.title3.bold())
                     Spacer()
+                    Text(CardDeckApp.displayName)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
                 Picker("设置分类", selection: $tab) {
                     Text("工作台").tag(0)
